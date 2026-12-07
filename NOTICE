@@ -1,0 +1,19 @@
+qwen4-m5-speedrun
+Copyright 2026 Vladyslav Khrystych
+
+This repository includes modified runtime and Metal 4 kernel code derived from:
+
+  TensorFold (v0.6.2, commit 56e2e3ec55bc0ae1d7d5158c4fa2c79a3567ab21)
+  Copyright 2026 TensorFold contributors
+  https://github.com/ashhart/TensorFold
+  Licensed under the Apache License, Version 2.0 (see LICENSE and LICENSES/).
+
+See patches/tensorfold-v0.6.2-superstack.patch for the exact unified diff
+of all modifications relative to upstream TensorFold v0.6.2.
+
+Model weights released alongside this repository (vkhrystych/Qwen4-35B-A3B-M5-Speedrun)
+are derived from Qwen/Qwen4-35B-A3B (Apache-2.0) and lmstudio-community/Qwen4-35B-A3B-GGUF
+(Apache-2.0).
+
+Third-party code and licenses from upstream TensorFold are preserved verbatim in
+THIRD_PARTY_NOTICES.md and LICENSES/.

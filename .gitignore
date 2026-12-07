@@ -1,0 +1,22 @@
+# Python & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Compiled native artifacts (built locally by scripts/install.sh)
+*.dylib
+*.so
+*.o
+
+# Model weights & local benchmark outputs
+weights/
+.gpu.lock
+*.safetensors
+*.gguf
+*.npz
+
+# OS
+.DS_Store
