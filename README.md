@@ -28,13 +28,7 @@ Every tier below was evaluated on the exact same **4-workload decode suite** (`c
 | **7. Mode B — Sweet-Spot (Recommended)** — + R14 `top_k=7 (α=0)` *(0 backbone FT!)* | **268.21 tok/s** | **`2.94×`** | **280.5** | **312.2** | **199.7** | **280.5** | **4,474 *(907 ms)*** | **339.1** | **16/16 (100%)** | **4/4** | **4.9966** *(-1.98%!)* |
 | **8. Mode C — Max-Speed Turbo** — + R14 `top_k=6 (α=0)` *(0 backbone FT!)* | **294.66 tok/s** | **`3.22×`** | **309.1** | **334.0** | **193.9** | **341.6** | **4,849 *(837 ms)*** | **354.0** | **15/16** *(matches llama.cpp)* | **4/4** | **5.1272** *(+0.58%)* |
 
-```mermaid
-xychart-beta
-    title "Qwen4-35B-A3B Avg Decode Speed Progression on Apple M5 Max (tok/s)"
-    x-axis ["USB GGUF", "NVMe GGUF", "llama MTP", "Stock MLX", "7 Kernels", "Mode A (Lossless)", "+2b PLE", "Mode B (16/16)", "Mode C (3.22x)"]
-    y-axis "Average Decode Throughput (tok/s)" 0 --> 320
-    bar [91.37, 99.22, 116.80, 157.65, 189.75, 257.83, 259.77, 268.21, 294.66]
-```
+![Qwen4-35B-A3B M5 Max Decode Speed Progression](assets/speed_progression.png)
 
 > **Verification & Scientific Honesty Notes:**
 > - On **Mode A**, swapping in `R16 v3` MTP achieves **21/21 (100.00%) exact SHA parity** with the 7-kernel stack and **0.0000% PPL delta** (`5.0977`), with zero changes to any target model weight; the difference vs stock `tensorfold` SHAs is strictly 1-ULP FP16/BF16 accumulation order from R07's FP16 GDN state + `mpp::tensor_ops` HC (live fused PPL `5.1295` vs stock `5.1336`, i.e. `-0.08%`).
@@ -112,7 +106,7 @@ Add `"chat_template_kwargs": {"enable_thinking": false}` to disable reasoning bl
 ## Architecture of the Super-Stack
 
 ```mermaid
-flowchart LR
+flowchart TD
     P["Prompt / Context"] --> R19["R19: Metal 4 GQA 8:1 + Split-4K Prefill (4,849 tok/s)"]
     R19 --> R12["R12 / R08: 2-Bit ALS GPU PLE (6.4 GB) or C libfast_ple (7.5 us)"]
     R12 --> R07["R07: Zero-Write GDN Ckpt + FP16 State + M5 mpp::tensor_ops 81x HC"]
