@@ -63,10 +63,13 @@ if [[ ${#ALIASES[@]} -eq 0 ]]; then
   ALIASES=("qwen4")
 fi
 
-# Pick Python interpreter (worktree-friendly: honor TENSORFOLD_PYTHON / QWEN4_PYTHON, local .venv, or shared git common-dir .venv)
+# Pick Python interpreter (worktree-friendly: honor TENSORFOLD_PYTHON / QWEN4_PYTHON / TF_PYTHON, local .venv, or shared git common-dir .venv)
 PY=""
 if [[ -z "${TENSORFOLD_PYTHON:-}" && -n "${QWEN4_PYTHON:-}" ]]; then
   TENSORFOLD_PYTHON="$QWEN4_PYTHON"
+fi
+if [[ -z "${TENSORFOLD_PYTHON:-}" && -n "${TF_PYTHON:-}" ]]; then
+  TENSORFOLD_PYTHON="$TF_PYTHON"
 fi
 if [[ -n "${TENSORFOLD_PYTHON:-}" && -x "${TENSORFOLD_PYTHON}" ]]; then
   PY="${TENSORFOLD_PYTHON}"
