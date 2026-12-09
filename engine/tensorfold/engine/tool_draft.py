@@ -155,6 +155,51 @@ class ToolCallProposer:
 
         return 1 << 30 if self._last_structural else int(getattr(self.fallback, "last_match", 0) or 0)
 
+    def _decode_one(self, token: int) -> str:
+        cached = self.__dict__.get("_tok_str_cache")
+        if cached is None:
+            cached = self.__dict__["_tok_str_cache"] = {}
+        s = cached.get(token)
+        if s is None:
+            s = self.tokenizer.decode([int(token)])
+            cached[token] = s
+        return s
+
+    def plan_with_m1(self, context: Sequence[int], m1: int, max_draft: int, hybrid: Any = None) -> list[int] | None:
+        """Draft structural tool-call tokens anchored on MTP's free ``m1`` prediction (0 extra MTP steps)."""
+
+        if max_draft <= 0:
+            return None
+        m1 = int(m1)
+        text = self._output(context)
+        follow = self.structure(text)
+        if follow:
+            stoks = (self.end_ids if follow == _END else self._encode(follow))[:max_draft]
+            if stoks and stoks[0] == m1:
+                self._last_structural = True
+                self.structural_proposals += 1
+                self.structural_tokens += len(stoks)
+                return stoks
+        piece = self._decode_one(m1)
+        if piece:
+            follow2 = self.structure(text + piece)
+            if follow2:
+                stoks2 = self.end_ids if follow2 == _END else self._encode(follow2)
+                if stoks2:
+                    draft = [m1, *stoks2][:max_draft]
+                    if len(draft) < max_draft and hybrid is not None and len(draft) >= 2:
+                        ext, ml, _, dom_c, tot_c = hybrid.query_suffix(draft, max_draft - len(draft), min_match=2)
+                        if ext and (ml >= 3 or (ml == 2 and dom_c >= 2 and dom_c / max(tot_c, 1) >= 0.75)):
+                            draft.extend(ext[:max_draft - len(draft)])
+                    self._last_structural = True
+                    self.structural_proposals += 1
+                    self.structural_tokens += len(draft)
+                    return draft
+        return None
+
+    def observe_structural(self, accepted: int) -> None:
+        self.structural_accepted += int(accepted)
+
     def propose(self, context: Sequence[int], max_draft: int) -> list[int]:
         self._last_structural = False
         if self.fallback is not None:

@@ -86,7 +86,9 @@ def build_parser(handlers: dict[str, Callable[[argparse.Namespace], int]]) -> ar
                             "demand instead of prefilling again (0: off; needs --snapshot-dir)")
     speed.add_argument("--snapshot-dir", default=str(Path.home() / ".cache" / "tensorfold" / "prefix-snapshots"),
                        help="where system-block and conversation snapshots are kept ('none': in memory only)")
-    speed.add_argument("--max-snapshots", type=int, default=3, help="system-block snapshots loaded at start")
+    speed.add_argument("--max-snapshots", type=int, default=8, help="system-block snapshots loaded at start")
+    speed.add_argument("--prefill-step", type=int, default=None,
+                       help="override prompt chunk grid size in tokens (e.g. 2048; default: family's 2048-token grid)")
     speed.add_argument("--parallel", default="auto",
                        help="requests decoded together, their windows sharing each round's forward: a number, or "
                             "auto (Mac: up to 8, each started only while the projected memory fits the budget; "

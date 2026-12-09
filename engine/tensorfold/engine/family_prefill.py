@@ -28,15 +28,15 @@ class FamilyPrefill:
     pass_cache = 16 * 1024**3   # MLX's cache of freed buffers during a pass, where the memory budget has room for it
 
     def _family_feed(self, tokens: Sequence[int], cache: list[Any], chunks: Sequence[tuple[int, int]],
-                     prompt_data: Any = None) -> Any:
+                     prompt_data: Any = None, proposer: Any = None) -> Any:
         """Absorb the ``chunks`` ([begin, end) of ``tokens``); the last hidden state [1, 1, D], draft head fed too."""
 
-        return drain(self._family_feed_steps(tokens, cache, chunks, prompt_data))
+        return drain(self._family_feed_steps(tokens, cache, chunks, prompt_data, proposer=proposer))
 
     def _family_feed_steps(self, tokens: Sequence[int], cache: list[Any], chunks: Sequence[tuple[int, int]],
                            prompt_data: Any = None, wide: bool = False,
                            widths: list[int] | None = None, raised: list[bool] | None = None,
-                           whole: list[Any] | None = None) -> Iterator[None]:
+                           whole: list[Any] | None = None, proposer: Any = None) -> Iterator[None]:
         """``_family_feed`` as steps: yields between forwards; chunks, absorbs and eval stay whole."""
 
         import mlx.core as mx
@@ -94,7 +94,11 @@ class FamilyPrefill:
                                                             mx.array(nxt, dtype=mx.uint32), cache, start=at)
                 # an earlier chunk is read only through its caches (and a taps head's taps): MLX skips its last layer
                 reads_last = n == len(chunks) or (drafting and getattr(self.model, "draft_reads_hidden", True))
-                mx.eval(*((last,) if reads_last else ()), *cache_arrays(cache))
+                to_eval = (*((last,) if reads_last else ()), *cache_arrays(cache))
+                if proposer is not None and hasattr(proposer, "sync_index"):
+                    mx.async_eval(*to_eval)
+                    proposer.sync_index(tokens[:end], prompt_len=len(tokens))
+                mx.eval(*to_eval)
             finally:
                 if kept is not None:
                     mx.set_cache_limit(kept)
@@ -167,6 +171,8 @@ class FamilyPrefill:
         stream.history_checkpoints = []
         stream.prefill_widths = []
         stream.prefill_raised = []
+        proposer = getattr(stream, "proposer", None)
+        hp = proposer.fallback if (proposer is not None and hasattr(proposer, "structure")) else proposer
         try:
             fed = False
             for boundary in sorted({chunks.floor(int(b)) for b in checkpoints_at}):
@@ -176,7 +182,7 @@ class FamilyPrefill:
                     yield
                 yield from self._family_feed_steps(prompt, work, chunks.between(start, boundary), wide=True,
                                                    widths=stream.prefill_widths, raised=stream.prefill_raised,
-                                                   whole=whole)
+                                                   whole=whole, proposer=hp)
                 fed = True
                 if self.prefill_guard is None or self.prefill_guard.allow_checkpoint(work):
                     stream.history_checkpoints.append((list(prompt[:boundary]),
@@ -188,7 +194,7 @@ class FamilyPrefill:
                 yield
             hidden = yield from self._family_feed_steps(prompt, work, chunks.between(start, len(prompt)), prepared,
                                                         wide=True, widths=stream.prefill_widths,
-                                                        raised=stream.prefill_raised, whole=whole)
+                                                        raised=stream.prefill_raised, whole=whole, proposer=hp)
         except BaseException:
             at = whole[0]                              # stopped between chunks: keep the progress, a taken prefix too
             kept = [len(tokens) for tokens, _ in stream.history_checkpoints]
@@ -199,7 +205,16 @@ class FamilyPrefill:
             self._family_score(stream, hidden, cached_tokens)
             return work
         first = self._family_first(stream, work, hidden, cached_tokens, self._fed_rows - 1)
-        self._family_commit_first(stream, int(first.item()) if hasattr(first, "item") else int(first))
+        first_id = int(first.item()) if hasattr(first, "item") else int(first)
+        probs = getattr(stream, "probabilities", None)
+        first_logits = getattr(stream, "_first_logits", None)
+        if probs is not None and first_logits is not None:
+            from tensorfold.engine.probabilities import capture_mlx
+
+            stream._first_logits = None
+            capture_mlx(first_logits, [first_id], [len(stream.prompt_ids)], probs)
+            del first_logits
+        self._family_commit_first(stream, first_id)
         return work
 
     def _family_first(self, stream: Any, work: list[Any], hidden: Any, cached_tokens: int, row: int) -> Any:
@@ -213,23 +228,37 @@ class FamilyPrefill:
         stream.cache_len = prompt_len
         stream.cached_tokens = int(cached_tokens)
         stream.started_at = time.perf_counter()
+        probs = getattr(stream, "probabilities", None)
         fast_exact = getattr(self.model, "head_greedy_exact", None)
-        token = fast_exact(hidden) if (stream.sampling is None and stream.constraint is None and callable(fast_exact)) else None
+        use_fast = stream.sampling is None and stream.constraint is None and probs is None and callable(fast_exact)
+        token = fast_exact(hidden) if use_fast else None
         if token is None:
             logits = self.model.head(hidden)
             if stream.constraint is not None:                # the first token under the reply's grammar
                 logits = stream.constraint.mask(logits)
+            if probs is not None:
+                stream._first_logits = logits
             token = self._draw(logits, stream.sampling, [prompt_len])
         forced = self._forced_next(stream, token)
         if forced is not None:
             token = mx.array([forced], dtype=mx.uint32)
         if self.family_mtp and stream.drafts:
             # the head reads the prompt's last position and the first token, and drafts the one after it
-            firsts = self.model.speculate(work, token, prompt_len - 1, stream.sampling, start=row)
-            # the first drafts settle at the next round, so the first token goes out without the draft forward
-            self._next[stream.stream_id] = partial(self.model.settle, work, 1, firsts.reshape(-1)[:1],
-                                                   prompt_len + 1, stream.sampling, self._depth(stream))
-        elif self.pipelined and stream.constraint is None:      # a grammar reads each token before the next
+            use_probs = bool(getattr(self.model, "use_draft_probs", False))
+            spec = self.model.speculate(work, token, prompt_len - 1, stream.sampling, start=row, with_prob=use_probs)
+            if use_probs:
+                firsts, first_probs = spec
+                mx.async_eval(firsts, first_probs)
+            else:
+                firsts, first_probs = spec, None
+                mx.async_eval(firsts)
+            settle_first = getattr(self, "_settle_first_round", None)
+            if callable(settle_first):
+                self._next[stream.stream_id] = partial(settle_first, stream, work, firsts, first_probs)
+            else:
+                self._next[stream.stream_id] = partial(self.model.settle, work, 1, firsts.reshape(-1)[:1],
+                                                       prompt_len + 1, stream.sampling, self._depth(stream))
+        elif self.pipelined and stream.constraint is None and probs is None:      # a grammar reads each token before the next
             self._queue_next(stream, work, token)
         return token
 

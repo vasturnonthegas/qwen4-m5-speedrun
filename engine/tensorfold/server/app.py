@@ -59,6 +59,7 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
     accepts_sampling = True
     accepts_cancellation = True
     accepts_raw_prompt = True
+    supports_logprobs = True
     # the request's tool list never stops prose from streaming
     streams_prose_with_tools = True
 
@@ -97,9 +98,9 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
         grow_checkpoints: bool = False,
         vision_max_images: int | None = None,
     ) -> None:
-        # three candidate entries per conversation (history boundary, stable prefix, reply end)
+        # Keep sufficient LRU slots across 2048-grid chunks, turn histories, and raw prefix rollbacks.
         if checkpoint_slots is None:
-            checkpoint_slots = max(3 * int(lanes), 8)
+            checkpoint_slots = max(12 * int(lanes), 32)
         self._model = model
         self.vision = getattr(model, "vision", None)
         self.image_limits = DEFAULT_LIMITS if vision_max_images is None else ImageLimits(max_images=vision_max_images)
@@ -137,7 +138,7 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
             CheckpointStore(int(checkpoint_slots), copier=self.engine.copy_single_cache,
                             budget_bytes=checkpoint_budget_bytes,
                             sizer=cache_nbytes if memory_budget_bytes is not None else self.engine.cache_nbytes,
-                            pinned_slots=max(3, self.max_snapshots))
+                            pinned_slots=max(8, self.max_snapshots))
             if int(checkpoint_slots) > 0 else None
         )
         self.requests_completed = 0
@@ -218,6 +219,17 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
                   f"{window:,}-token request and a shared round leave idle, freed whenever a request needs it",
                   flush=True)
 
+    def _vocab_size(self) -> int:
+        args = getattr(self._model, "args", None)
+        model_vocab = int(getattr(args, "vocab_size", 0) or 0)
+        with self.tokenizer_lock:
+            tok = getattr(self.tokenizer, "_tokenizer", self.tokenizer)
+            try:
+                tok_vocab = len(tok)
+            except TypeError:
+                tok_vocab = int(getattr(tok, "vocab_size", 0) or 0)
+        return max(model_vocab, tok_vocab)
+
     def chat(
         self,
         messages: list[dict[str, Any]],
@@ -225,6 +237,7 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
         max_tokens: int | None = None,
         temperature: float = 0.0,
         on_delta: Any | None = None,
+        on_start: Any | None = None,
         tools: list[dict[str, Any]] | None = None,
         sampling: dict[str, Any] | None = None,
         cancellation: Cancellation | None = None,
@@ -241,8 +254,9 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
         cancellation = cancellation or Cancellation()
         try:
             return self._chat_prepared(messages, max_tokens=limit, temperature=temperature, on_delta=on_delta,
-                                       tools=tools, received_at=received_at, background=background,
-                                       preparing=preparing, reply_limit_explicit=max_tokens is not None,
+                                       on_start=on_start, tools=tools, received_at=received_at,
+                                       background=background, preparing=preparing,
+                                       reply_limit_explicit=max_tokens is not None,
                                        cancellation=cancellation, prompt=prompt)
         except BaseException:
             self.scheduler.cancel(cancellation)
@@ -274,6 +288,7 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
         max_tokens: int,
         temperature: float,
         on_delta: Any | None,
+        on_start: Any | None = None,
         tools: list[dict[str, Any]] | None,
         received_at: float,
         background: bool,
@@ -287,6 +302,14 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
         cancellation.check()
         fields = getattr(_REQUEST, "sampling", None) or {}
         stops = StopPolicy(fields, self.tokenizer, self.tokenizer_lock, self.stop_ids)
+        vocab = self._vocab_size()
+        if stops.stop_token_ids and vocab > 0 and any(tid >= vocab for tid in stops.stop_token_ids):
+            raise RequestError(f"stop_token_ids must be in 0..{vocab - 1}")
+        from tensorfold.server.probabilities import probability_options
+
+        logprobs_top = (fields["logprobs_top"] if "logprobs_top" in fields
+                        else probability_options(fields, supported=self.supports_logprobs,
+                                                 is_completion=prompt is not None))
         requested = fields.get("enable_thinking")
         thinking = self.enable_thinking if requested is None else bool(requested)
         from tensorfold.server.prompts import prepare_prompt
@@ -315,25 +338,39 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
                 )
             limit = min(limit, room)
         system_len = 0 if prompt is not None or rendered.vision is not None else self.system_prefix_len(messages, tools, prompt_ids, thinking=thinking)
+        explicit_prefix = fields.get("cache_prefix_len")
+        pin_prefix = min(int(explicit_prefix), len(prompt_ids) - 1) if explicit_prefix else 0
+        shared_candidates: set[int] = set()
+        if system_len >= 512:
+            shared_candidates.update(range(2048, system_len, 2048))
+            shared_candidates.update(n for n in (system_len - 2048, system_len - 512, system_len) if n >= 512)
+        if pin_prefix >= 256:
+            shared_candidates.update(range(2048, pin_prefix, 2048))
+            shared_candidates.add(pin_prefix)
         spec = self._resolve_sampling(fields, temperature, prompt_ids)
         drafts = self.use_proposer and fields.get("draft", True) is not False
         shaped = thinking and any(fields.get(k) is not None for k in grammar.FIELDS)
         think_end = self._token_id(self.think_markers[1]) if shaped else -1     # a grammar starts after it
 
         def make_job() -> ChatJob:
+            from tensorfold.engine.probabilities import Probabilities
+
+            probs = Probabilities(int(logprobs_top), len(prompt_ids), limit) if logprobs_top is not None else None
             job = ChatJob(
                 job_id=f"req-{uuid.uuid4().hex[:12]}",
                 prompt_ids=prompt_ids,
                 max_tokens=limit,
                 temperature=float(temperature),
                 history_len=history_len,
-                # Snapshot before the system block ends to retain reusable prefixes when session-specific tails differ.
-                shared_prefix_lens=tuple(n for n in (system_len - 2048, system_len - 512, system_len)
-                                         if n >= 512) if system_len else (),
+                # Snapshot 2048-grid system blocks and explicit reusable prefixes for persistence across restarts.
+                shared_prefix_lens=tuple(sorted(shared_candidates)),
                 sampling=spec,
                 background=background,
                 drafts=drafts,
-                ignore_eos=stops.ignore_eos, stop_check=stops if stops.strings else None,
+                ignore_eos=stops.ignore_eos,
+                stop_token_ids=stops.stop_token_ids,
+                stop_check=stops if stops.strings else None,
+                probabilities=probs,
                 cancellation=cancellation, call_gate=self._call_gate(fields, prompt_ids, tools),
                 constraint=grammar.request_constraint(self, fields, think_end if think_end >= 0 else None),
                 vision=rendered.vision,
@@ -378,12 +415,29 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
         visible_text = IncrementalText(self.tokenizer, self.tokenizer_lock)
         replay: list[int] = []        # tokens a preempted job already delivered, owed again by its rerun
         preemptions = 0
+        saw_sentinel = False
         while True:
             cancellation.check()
-            try:
-                chunk = job.chunks.get(timeout=0.05)
-            except queue.Empty:
-                continue
+            if saw_sentinel:
+                chunk = None
+                saw_sentinel = False
+            else:
+                try:
+                    chunk = job.chunks.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if chunk is not None:
+                    merged = list(chunk)
+                    while True:
+                        try:
+                            nxt = job.chunks.get_nowait()
+                        except queue.Empty:
+                            break
+                        if nxt is None:
+                            saw_sentinel = True
+                            break
+                        merged.extend(nxt)
+                    chunk = merged
             cancellation.check()
             if chunk is None:
                 if job.preempted and job.error is None:
@@ -406,6 +460,8 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
                     continue
             if not first_token_at:
                 first_token_at = time.perf_counter()
+                if on_start is not None:
+                    on_start({"prompt_tokens": len(prompt_ids), "cached_tokens": int(job.cached_tokens)})
             collected.extend(chunk)
             metrics.tokens(len(collected), first_token_at)
             if on_delta is None or streaming_done:
@@ -438,10 +494,14 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
                     on_delta(call_delta)
         if job.error is not None:
             raise job.error
+        if not first_token_at and on_start is not None:
+            on_start({"prompt_tokens": len(prompt_ids), "cached_tokens": int(job.cached_tokens)})
 
         content_tokens = strip_trailing_stops(collected, set(stops.eos_ids))
         with self.tokenizer_lock:
-            text = stops.visible(self.tokenizer.decode(content_tokens))
+            raw_decoded = self.tokenizer.decode(content_tokens)
+        matched_hit = stops.matched_string(raw_decoded)
+        text = stops.visible(raw_decoded)
         if thinking or self.think_markers == CHANNEL_MARKERS:
             reasoning_text, content = split_thinking(text, finished=True, markers=self.think_markers)
             reasoning = reasoning_text.strip() or None
@@ -449,38 +509,55 @@ class ChatApp(RequestOptions, PromptBlocks, DecisionRequests):
             content, reasoning = parse_harmony_output(text)
         stops.flush(on_delta, content, reasoning, streamed, streamed_reasoning, calls_stream is not None)
         stream = job.stream
+        finish_reason = stream.finish_reason if stream is not None else "length"
+        stop_reason: int | str | None = None
+        if finish_reason == "stop":
+            if collected and int(collected[-1]) in stops.stop_token_ids:
+                stop_reason = int(collected[-1])
+            elif matched_hit is not None:
+                stop_reason = matched_hit[1]
+            elif collected and int(collected[-1]) in stops.eos_ids:
+                stop_reason = int(collected[-1])
+        logprob_rows = job.probabilities.emitted(collected) if job.probabilities is not None else None
         seconds = max(0.0, job.finished_at - job.submitted_at)
         decode_seconds = max(0.0, job.finished_at - job.prefilled_at) if job.prefilled_at else 0.0
         decode_tokens = max(0, len(collected) - 1)
+        runtime_info: dict[str, Any] = {
+            "enable_thinking": thinking,
+            "reasoning_effort": self.effort_for(fields.get("reasoning_effort")) if thinking else "none",
+            "engine": self.exact_mode["engine"],
+            "tokens_per_second": (decode_tokens / decode_seconds) if decode_seconds > 0 else 0.0,
+            "seconds": seconds,
+            "prefill_seconds": max(0.0, job.prefilled_at - job.submitted_at) if job.prefilled_at else None,
+            # plan chunks each prompt forward took (a prompt pass takes several while it fills alone)
+            "prefill_widths": list(getattr(stream, "prefill_widths", None) or []),
+            # whether each of those forwards kept its freed buffers in the raised pass cache
+            "prefill_raised": list(getattr(stream, "prefill_raised", None) or []),
+            "time_to_first_token": (first_token_at - received_at) if first_token_at else None,
+            "sampling": "exact" if spec is not None else "greedy",
+            "drafts": bool(job.drafts),
+            # the reply's token ids, hashed: drafted and ``"draft": false`` replies must match
+            "token_sha": _token_sha(collected),
+            # the narrowest verify window of the reply's rounds (drafted replies: 2 or more)
+            "min_rows": int(getattr(job.stream, "min_rows", 0) or 0),
+        }
+        if fields.get("return_token_ids"):
+            runtime_info["token_ids"] = list(collected)
         reply: dict[str, Any] = {
             "content": content,
             "reasoning": reasoning,
             "tool_calls_streamed": bool(calls_stream is not None and calls_stream.streamed),
-            "finish_reason": stream.finish_reason if stream is not None else "length",
+            "finish_reason": finish_reason,
+            "stop_reason": stop_reason,
+            "token_ids": list(collected),
+            "prompt_token_ids": list(prompt_ids),
+            "logprobs_rows": logprob_rows,
             "prompt_tokens": len(prompt_ids),
             "cached_tokens": int(job.cached_tokens),
             "completion_tokens": len(collected),
             "reasoning_tokens": reasoning_count(collected, self._token_id(self.think_markers[1]) if thinking else -1),
             "seconds": seconds,
-            "runtime": {
-                "enable_thinking": thinking,
-                "reasoning_effort": self.effort_for(fields.get("reasoning_effort")) if thinking else "none",
-                "engine": self.exact_mode["engine"],
-                "tokens_per_second": (decode_tokens / decode_seconds) if decode_seconds > 0 else 0.0,
-                "seconds": seconds,
-                "prefill_seconds": max(0.0, job.prefilled_at - job.submitted_at) if job.prefilled_at else None,
-                # plan chunks each prompt forward took (a prompt pass takes several while it fills alone)
-                "prefill_widths": list(getattr(stream, "prefill_widths", None) or []),
-                # whether each of those forwards kept its freed buffers in the raised pass cache
-                "prefill_raised": list(getattr(stream, "prefill_raised", None) or []),
-                "time_to_first_token": (first_token_at - received_at) if first_token_at else None,
-                "sampling": "exact" if spec is not None else "greedy",
-                "drafts": bool(job.drafts),
-                # the reply's token ids, hashed: drafted and ``"draft": false`` replies must match
-                "token_sha": _token_sha(collected),
-                # the narrowest verify window of the reply's rounds (drafted replies: 2 or more)
-                "min_rows": int(getattr(job.stream, "min_rows", 0) or 0),
-            },
+            "runtime": runtime_info,
         }
         if stream is not None:
             speculative: dict[str, Any] = {

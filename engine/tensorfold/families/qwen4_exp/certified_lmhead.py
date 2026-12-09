@@ -106,6 +106,19 @@ _M1_4BIT_ARGMAX_SRC = r"""
   }
 """
 
+# M1 + tile exp-sum for exact single-pass fused argmax + softmax top-1 probability (zero DRAM logit writes!)
+_M1_4BIT_ARGMAX_PROB_SRC = _M1_4BIT_ARGMAX_SRC.replace(
+    "    const int ntgs = N / 64;\n"
+    "    OUT_V[m * ntgs + tg_x] = bv;\n"
+    "    OUT_ID[m * ntgs + tg_x] = bi;\n",
+    "    float bs = 0.0f;\n"
+    "    for (int c = 0; c < 64; c++) bs += metal::exp(rowp[c] - bv);\n"
+    "    const int ntgs = N / 64;\n"
+    "    OUT_V[m * ntgs + tg_x] = bv;\n"
+    "    OUT_ID[m * ntgs + tg_x] = bi;\n"
+    "    OUT_S[m * ntgs + tg_x] = bs;\n",
+)
+
 # ---------------------------------------------------------------------------
 # M2_1SG: 1-simdgroup (1 KB TG memory!) 2-bit Non-Uniform Lloyd-Max {0,5,9,14} (-7.0)
 # on M5 Metal 4 mpp::tensor_ops with mode::multiply_accumulate!
@@ -598,6 +611,50 @@ _ARGMAX_REDUCE_SRC = r"""
   }
 """
 
+_ARGMAX_PROB_REDUCE_SRC = r"""
+  const uint r = threadgroup_position_in_grid.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint tid = thread_position_in_threadgroup.x;
+  constexpr uint TG = 256;
+  constexpr uint NSG = TG / 32;
+  const uint N = dims[0];
+  float bv = -INFINITY;
+  uint bi = 0xFFFFFFFFu;
+  const size_t base = size_t(r) * N;
+  for (uint i = tid; i < N; i += TG) {
+    float v = VALS[base + i];
+    uint id = IDS[base + i];
+    if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+  }
+  float sm = simd_max(bv);
+  uint sid = simd_min(bv == sm ? bi : 0xFFFFFFFFu);
+  threadgroup float fv[NSG];
+  threadgroup uint fi[NSG];
+  if (lane == 0) { fv[sg] = sm; fi[sg] = sid; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float gv = -INFINITY;
+  uint gi = 0xFFFFFFFFu;
+  for (uint s = 0; s < NSG; s++) {
+    if (fv[s] > gv || (fv[s] == gv && fi[s] < gi)) { gv = fv[s]; gi = fi[s]; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float ls = 0.0f;
+  for (uint i = tid; i < N; i += TG) {
+    ls += VALS_S[base + i] * metal::exp(VALS[base + i] - gv);
+  }
+  ls = simd_sum(ls);
+  if (lane == 0) fv[sg] = ls;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float z = 0.0f;
+    for (uint s = 0; s < NSG; s++) z += fv[s];
+    const float p = (z > 0.0f) ? metal::clamp(1.0f / z, 0.0f, 1.0f) : 0.0f;
+    BEST_ID[r] = gi;
+    PROB_U32[r] = uint(p * 1000000.0f + 0.5f);
+  }
+"""
+
 # 3-Tier Threshold Gather (zero truncation of top candidates!) + Exact 4-bit g32 Dot Product + Argmax
 _FAST_VERIFY4_3TIER_SRC = r"""
   constexpr uint D = 2048;
@@ -984,6 +1041,9 @@ class FastOutputHead:
         self._k_reduce = _get_k(("reduce",), lambda: mx.fast.metal_kernel(
             name="r15_prod_reduce", input_names=["VALS", "IDS", "dims"], output_names=["BEST_V", "BEST_ID"],
             source=_ARGMAX_REDUCE_SRC))
+        self._k_reduce_prob = _get_k(("reduce_prob",), lambda: mx.fast.metal_kernel(
+            name="r15_prod_reduce_prob", input_names=["VALS", "VALS_S", "IDS", "dims"],
+            output_names=["BEST_ID", "PROB_U32"], source=_ARGMAX_PROB_REDUCE_SRC))
         self._k_ver4 = _get_k(("ver4_3t", self.gs), lambda: mx.fast.metal_kernel(
             name=f"r15_prod_ver4_3tier_g{self.gs}", input_names=["H", "W", "S", "B", "CAND_V", "CAND_I", "dims"],
             output_names=["OUT_V", "OUT_ID"], source=f"  constexpr uint GS = {self.gs}u;\n" + _FAST_VERIFY4_3TIER_SRC))
@@ -992,6 +1052,11 @@ class FastOutputHead:
                 name=f"r15_prod_m1fx_{self.V}_{self._m1_gs}",
                 input_names=["X", "Wq", "SBt", "mdims"], output_names=["OUT_V", "OUT_ID"],
                 source=f"  constexpr int N = {self.V};\n  constexpr int K = {self.D};\n  constexpr int GS = {self._m1_gs};\n" + _M1_4BIT_ARGMAX_SRC,
+                header=_MPP_HEADER))
+            self._k_m1_prob = _get_k(("m1_fx_prob", self.V, self.D, self._m1_gs), lambda: mx.fast.metal_kernel(
+                name=f"r15_prod_m1fx_prob_{self.V}_{self._m1_gs}",
+                input_names=["X", "Wq", "SBt", "mdims"], output_names=["OUT_V", "OUT_ID", "OUT_S"],
+                source=f"  constexpr int N = {self.V};\n  constexpr int K = {self.D};\n  constexpr int GS = {self._m1_gs};\n" + _M1_4BIT_ARGMAX_PROB_SRC,
                 header=_MPP_HEADER))
         if self._w2_t is not None:
             if self._m2_interleaved:
@@ -1033,7 +1098,7 @@ class FastOutputHead:
         for wm in (1, 2):
             dummy = mx.zeros((wm, self.D), dtype=mx.bfloat16)
             if self.mode in ("m1_4b_g32", "m1_4b_g64", "m1_4b"):
-                mx.eval(self.run_m1(dummy))
+                mx.eval(self.run_m1(dummy), *self.run_m1_with_prob(dummy))
             elif self.mode in ("m2_2b_rerank", "m2_2b"):
                 mx.eval(self.run_m2(dummy))
             elif self.mode == "m3_cert_exact":
@@ -1071,6 +1136,36 @@ class FastOutputHead:
             grid=(M * 256, 1, 1), threadgroup=(256, 1, 1),
             output_shapes=[(M,), (M,)], output_dtypes=[mx.float32, mx.uint32])
         return self._map_ids(bid)
+
+    def run_m1_with_prob(self, h: mx.array) -> tuple[mx.array, mx.array]:
+        """Fused 4-bit mpp::tensor_ops + in-TG argmax + softmax top-1 probability (u32 scaled by 1e6)."""
+        x2 = h.reshape(-1, self.D)
+        M = int(x2.shape[0])
+        if M > 16:
+            parts = [self.run_m1_with_prob(x2[i:i + 16]) for i in range(0, M, 16)]
+            return mx.concatenate([p[0] for p in parts]), mx.concatenate([p[1] for p in parts])
+        mdims = lane_qmm._mdims(M, 16)
+        ntgs = self.V // 64
+        ov, oi, osum = self._k_m1_prob(
+            inputs=[x2, self._m1_tiled, self._m1_sbt, mdims],
+            grid=(ntgs * 64, 1, 1), threadgroup=(64, 1, 1),
+            output_shapes=[(M, ntgs), (M, ntgs), (M, ntgs)],
+            output_dtypes=[mx.float32, mx.uint32, mx.float32])
+        bid, prob_u32 = self._k_reduce_prob(
+            inputs=[ov, osum, oi, mx.array([ntgs], dtype=mx.uint32)],
+            grid=(M * 256, 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(M,), (M,)], output_dtypes=[mx.uint32, mx.uint32])
+        return self._map_ids(bid), prob_u32
+
+    def greedy_stage1_with_prob(self, h: mx.array) -> tuple[mx.array, mx.array] | None:
+        """Zero-overhead greedy (tokens [M] uint32, probs_u32 [M] uint32) when 4-bit M1 tiled head is active."""
+        if self._m1_tiled is None:
+            return None
+        M = int(h.size // self.D)
+        self.stats["calls"] += 1
+        self.stats["rows"] += M
+        self.stats["certified"] += M
+        return self.run_m1_with_prob(h)
 
     def run_m2(self, h: mx.array) -> mx.array:
         """Two-stage 2-bit Lloyd-Max -> exact 4-bit verify (R=1 reg half4, R>=2 4SG pre-interleaved mpp)."""

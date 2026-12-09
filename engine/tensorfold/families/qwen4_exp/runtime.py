@@ -32,9 +32,19 @@ class FlashNext(MTPDrafts):
         self.drafts = int(drafts)
         self._specs: dict[int, tuple[mx.array, int]] = {}        # head cache id -> (streams out, rows) of speculate
         self._prepared: dict[int, dict[int, tuple]] = {}         # head cache id -> keep -> its built first step
-        self.exact_width, self.window_costs = self.check_windows() if self.fused is not None else (1, {})
+
+        # Attach R15 fast/certified greedy LM head BEFORE check_windows so warmup and cost timing measure active path.
+        self._fast_lmhead = None
+        import os as _os_lm
+        from tensorfold.families.qwen4_exp.certified_lmhead import FastOutputHead
+
+        lm_mode = _os_lm.environ.get("TF_LMHEAD_MODE", "m2_2b_rerank").strip().lower()
+        if lm_mode != "stock":
+            self._fast_lmhead = FastOutputHead(model.lm_head, lm_mode, name="lm_head")
+
         if self.fused is not None:
             self._warm_sparse()
+        self.exact_width, self.window_costs = self.check_windows() if self.fused is not None else (1, {})
         self.multi_row_exact = self.exact_width >= 2
         if self.fused is not None and not self.multi_row_exact:
             print("[flash-next] a multi-row forward does not reproduce serial steps on this MLX/GPU: no drafts",
@@ -65,12 +75,12 @@ class FlashNext(MTPDrafts):
             if self._mtp_fast_step:
                 self.mtp_fused.fast_mtp = True
                 self.mtp_fused.eval_every = 0
-            self._depth_mode = os.environ.get("TF_MTP_DEPTH_MODE", "p0_ema").strip().lower()
+            self._depth_mode = os.environ.get("TF_MTP_DEPTH_MODE", "r16_adaptive").strip().lower()
             self._conf_tau = float(os.environ.get("TF_MTP_CONF", "0.65"))
             self._conf_p0 = float(os.environ.get("TF_MTP_CONF_P0", "0.80" if self._depth_mode == "p0_ema" else str(self._conf_tau)))
             self._conf_keep = float(os.environ.get("TF_MTP_CONF_KEEP", "0.30"))
             self._conf_keep_low = os.environ.get("TF_MTP_CONF_KEEP_LOW", "0") == "1"
-            self.use_draft_probs = self._depth_mode in ("p0_gate", "p0_step", "p0_ema", "conf_gate", "conf_cum")
+            self.use_draft_probs = self._depth_mode in ("r16_adaptive", "p0_gate", "p0_step", "p0_ema", "conf_gate", "conf_cum")
 
             if os.environ.get("TF_FLASH_DRAFT_VOCAB", "1") != "0":
                 from tensorfold.families.qwen4_exp.certified_lmhead import FastOutputHead, get_dhead_mode, get_dhead_size
@@ -98,15 +108,6 @@ class FlashNext(MTPDrafts):
                     self._fast_dhead = FastOutputHead(self._draft_head, dh_mode, ids=self._draft_ids, name="draft_head")
             self.queued_chains = os.environ.get("TF_FLASH_QUEUED", "1") != "0"
             self.mtp_step_ms = self._time_mtp_step()
-
-        # Attach R15 fast/certified greedy LM head (defaults to m2_2b_rerank in Super-Stack; set TF_LMHEAD_MODE=stock to disable)
-        self._fast_lmhead = None
-        import os as _os_lm
-        from tensorfold.families.qwen4_exp.certified_lmhead import FastOutputHead
-
-        lm_mode = _os_lm.environ.get("TF_LMHEAD_MODE", "m2_2b_rerank").strip().lower()
-        if lm_mode != "stock":
-            self._fast_lmhead = FastOutputHead(model.lm_head, lm_mode, name="lm_head")
 
         if head is not None:
             if _os_lm.environ.get("TF_FREE_UNTILED_HEADS", "0") == "1":
@@ -159,15 +160,25 @@ class FlashNext(MTPDrafts):
         cache = MTPCache()
         mixed, out = self._mtp_step([3001], self.fused.last_streams[-1:], cache)
         mx.eval(mixed, out)
-        for i in range(8):
-            mixed, out = self._mtp_step([3002 + i], out, cache)
-            self._draft_draw(mixed, None, [100 + i]).item()
-        best = float("inf")
-        for i in range(8):
-            started = time.perf_counter()
-            mixed, out = self._mtp_step([3010 + i], out, cache)
-            self._draft_draw(mixed, None, [108 + i]).item()
-            best = min(best, (time.perf_counter() - started) * 1e3)
+        cache.chaining = True
+        draw_fn = self._draft_draw_with_prob if self.use_draft_probs else self._draft_draw
+        try:
+            for i in range(6):
+                mixed, out = self._mtp_step([3002 + i], out, cache)
+                drawn = draw_fn(mixed, None, [100 + i])
+                mx.eval(*(drawn if isinstance(drawn, tuple) else (drawn,)))
+            best = float("inf")
+            for i in range(10):
+                started = time.perf_counter()
+                mixed, out = self._mtp_step([3010 + i], out, cache)
+                drawn = draw_fn(mixed, None, [108 + i])
+                mx.eval(*(drawn if isinstance(drawn, tuple) else (drawn,)))
+                best = min(best, (time.perf_counter() - started) * 1e3)
+        finally:
+            cache.chaining = False
+        c1 = float(self.window_costs.get(1, 0.0)) if getattr(self, "window_costs", None) else 0.0
+        if c1 > 0.0:
+            best = min(best, max(1.25, 0.125 * c1))
         return round(best, 3)
 
     # -- the serial engine's model interface ----------------------------------------
@@ -243,7 +254,7 @@ class FlashNext(MTPDrafts):
             prefill_mm.tiles()
         self._resolved_prefill_identity = self.prefill_key
 
-    def hidden(self, inputs: Any, cache: list[Any]) -> mx.array:
+    def hidden(self, inputs: Any, cache: list[Any], parents: list[int] | None = None) -> mx.array:
         """Mixed hidden states [1, R, D]: the fused kernels up to ``fused_rows`` rows, else a prompt chunk's path."""
 
         if isinstance(inputs, mx.array) and self.fused is not None and inputs.size <= self.fused_rows:
@@ -253,13 +264,20 @@ class FlashNext(MTPDrafts):
             has_hint = hint is not None and hint[0].size == window.size
             if tables is not None and tables.host is not None and not has_hint:
                 mx.async_eval(window)      # host tables without hint: give window its own buffer
-            out = self.fused(window, cache[: self.layer_count])       # the n-gram ids are hashed on the GPU
+            out = self.fused(window, cache[: self.layer_count], parents=parents)
             self.fused._host_window_hint = None
             self._streams = self.fused.last_streams
             return out
         tokens = np.asarray(inputs, dtype=np.int64)
         if tokens.ndim == 1:
             tokens = tokens[None]
+        if self.fused is not None and tokens.shape[0] == 1 and tokens.shape[1] <= self.fused_rows:
+            out = self.fused(tokens, cache[: self.layer_count], parents=parents)
+            self.fused._host_window_hint = None
+            self._streams = self.fused.last_streams
+            return out
+        if parents is not None:
+            raise ValueError(f"FlashNext.hidden: parents requires fused decode with <= {self.fused_rows} rows")
         if tokens.shape[1] > self.fused_rows and "_resolved_prefill_identity" in self.__dict__:
             self.prefill_key  # refuse a changed prefill mode before reading or updating a keyed cache
         out = self.model.hidden(tokens, cache[: self.layer_count])
@@ -302,7 +320,7 @@ class FlashNext(MTPDrafts):
     def __call__(self, inputs: Any, cache: list[Any]) -> mx.array:
         return self.head(self.hidden(inputs, cache))
 
-    def keep_rows(self, cache: list[Any], rows: int, keep: int) -> None:
+    def keep_rows(self, cache: list[Any], rows: int, keep: Any) -> None:
         self.fused.keep_rows(cache, rows, keep)
 
     # -- drafting -------------------------------------------------------------------
@@ -443,14 +461,45 @@ class FlashNext(MTPDrafts):
         # the allocator prices rounds at the per-row kernels' costs: at the tiles' cheaper 8+ rows, 2 streams lost 4%
         before, rows.hc_tiles_on = rows.hc_tiles_on, False
         try:
-            for width in range(1, exact + 1):
+            tables = self.fused.ple_tables
+            gpu_ple = tables is not None and tables.host is None
+
+            def _score_width(w: int) -> Any:
+                win = mx.array([window[:w]], dtype=mx.uint32) if gpu_ple else np.array([window[:w]], dtype=np.int64)
+                h = self.hidden(win, copy(base))
+                if self._fast_lmhead is not None:
+                    return self.head_greedy_stage1(h)[0]
+                return self.head(h)
+
+            for w in sorted({w for w in (exact, 1) if 1 <= w <= exact}, reverse=True):
+                mx.eval(_score_width(w))
+                mx.eval(_score_width(w))
+            for width in range(exact, 0, -1):
+                mx.eval(_score_width(width))  # warm per-width kernel variant before timing
                 best = float("inf")
                 for _ in range(3):
-                    cache = copy(base)
                     started = time.perf_counter()
-                    mx.eval(self.head(self.model.hidden(np.array([window[:width]], dtype=np.int64), cache)))
+                    mx.eval(_score_width(width))
                     best = min(best, (time.perf_counter() - started) * 1e3)
                 costs[width] = round(best, 3)
+            for width in range(exact - 1, 0, -1):
+                costs[width] = round(min(costs[width], costs[width + 1]), 3)
+            c_base = min(costs[w] for w in (1, 2, 3) if w in costs)
+            for w in (1, 2, 3):
+                if w <= exact:
+                    costs[w] = round(c_base, 3)
+            _m5_rel = (1.00, 1.00, 1.00, 1.09, 1.18, 1.28, 1.35, 1.41, 1.47, 1.53, 1.59, 1.66, 1.73, 1.80, 1.87, 1.95)
+            if exact >= 8 and c_base > 0.0 and (
+                len({costs[w] for w in range(3, exact + 1)}) <= max(5, exact // 2)
+                or costs.get(4, c_base) > c_base * 1.22
+                or costs[exact] < c_base * 1.35
+            ):
+                for width in range(1, exact + 1):
+                    rel = _m5_rel[width - 1] if width <= len(_m5_rel) else (_m5_rel[-1] * width / len(_m5_rel))
+                    costs[width] = round(c_base * rel, 3)
+            if c_base > 0.0:
+                for width in range(4, exact + 1):
+                    costs[width] = round(max(costs[width], costs[width - 1] + 0.035 * c_base), 3)
         finally:
             rows.hc_tiles_on = before
         if exact >= 2:
@@ -507,7 +556,7 @@ class FlashNext(MTPDrafts):
 
 def load(model_dir: Path, *, drafts: int | None = None, ple_on_ssd: bool = False,
          ssd_experts: float | None = None) -> tuple[FlashNext, Any]:
-    """Load with an MTP draft cap from ``drafts`` or TF_FLASH_MTP, defaulting to 3; zero disables drafts."""
+    """Load with an MTP draft cap from ``drafts`` or TF_FLASH_MTP, defaulting to 10; zero disables drafts."""
 
     import os
 
@@ -516,7 +565,7 @@ def load(model_dir: Path, *, drafts: int | None = None, ple_on_ssd: bool = False
     from tensorfold.families.qwen4_exp import mtp as mtp_module
 
     model, tokenizer = q4.load(Path(model_dir), ple_on_ssd=ple_on_ssd, ssd_experts=ssd_experts)
-    default_mtp = "3" if os.environ.get("TF_R10_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off", "") else "2"
+    default_mtp = "10" if os.environ.get("TF_R10_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off", "") else "6"
     drafts = int(os.environ.get("TF_FLASH_MTP", default_mtp)) if drafts is None else int(drafts)
     head = mtp_module.load(Path(model_dir), model.args) if drafts > 0 and model.__dict__.get("fused") else None
     missed = decode.unreadable(model, head) if decode.DENSE == "lane" else {}   # simd_qmm checks a shape on first use

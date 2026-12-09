@@ -220,6 +220,7 @@ class LaneStream:
     call_gate: Any = None
     # response_format's grammar (engine.grammar.Constraint): follows every committed token, masks each drawn row
     constraint: Any = None
+    probabilities: Any = None   # request-owned engine.probabilities.Probabilities, when logprobs are requested
     error: Any = None           # why the stream ended with finish_reason "error" (its grammar failed)
 
     @property
@@ -459,6 +460,7 @@ class LaneEngine(FamilyRounds):
         import copy as _copy
 
         import mlx.core as mx
+        import numpy as np
 
         out: list[Any] = []
         copies: list[Any] = []
@@ -473,10 +475,16 @@ class LaneEngine(FamilyRounds):
             materialize = getattr(item, "materialize", None)
             if materialize is not None:
                 materialize()                      # a lazily held state becomes arrays before it is copied
+            cls = type(item)
+            transient = set(getattr(cls, "transient", ()))
             clone = _copy.copy(item)
             for key, value in vars(item).items():
-                if isinstance(value, mx.array):
+                if key in transient:
+                    setattr(clone, key, getattr(cls, key, None))
+                elif isinstance(value, mx.array):
                     setattr(clone, key, own(value))
+                elif isinstance(value, np.ndarray):
+                    setattr(clone, key, value.copy())
                 elif isinstance(value, list):
                     setattr(clone, key, [own(v) for v in value])
             out.append(clone)

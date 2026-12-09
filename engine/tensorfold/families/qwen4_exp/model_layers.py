@@ -233,15 +233,24 @@ class LinearCache:
             self._gdn_mat(self)
             self._gdn_pending = None
 
+    def drop_spare(self) -> None:
+        """Flush deferred GDN state updates and clear transient rollback buffers before snapshot storage."""
+        self.materialize()
+        self.ple_rollback = None
+        self._gdn_mat = None
+
     @property
     def state(self) -> list[mx.array]:
-        return [a for a in (self.conv, self.ssm, self.ple_conv) if a is not None]
+        extra = (self.history,) if isinstance(self.history, mx.array) else ()
+        return [a for a in (self.conv, self.ssm, self.ple_conv, *extra) if a is not None]
 
 
 class AttentionCache:
     """A sparse-attention layer: keys, values, the indexer's raw keys, and its pooled block keys."""
 
     step = 256
+    transient = ("_pooled_buf",)
+    _pooled_buf: Any = None
 
     def __init__(self) -> None:
         self.keys: Any = None
@@ -250,6 +259,30 @@ class AttentionCache:
         self.pooled: Any = None     # normalized, rotated keys of blocks [0, pooled.shape[1])
         self._pooled_buf: Any = None
         self.offset = 0
+
+    def drop_spare(self) -> None:
+        """Release scratch pooled capacity and trim unused trailing buffer capacity past ``self.offset``."""
+        self._pooled_buf = None
+        n = int(self.offset)
+        evals: list[mx.array] = []
+        if self.keys is not None:
+            if n <= 0:
+                self.keys = self.values = self.index_keys = self.pooled = None
+                return
+            if int(self.keys.shape[2]) > n:
+                self.keys = mx.contiguous(self.keys[:, :, :n])
+                self.values = mx.contiguous(self.values[:, :, :n])
+                self.index_keys = mx.contiguous(self.index_keys[:, :n])
+                evals.extend((self.keys, self.values, self.index_keys))
+        if self.pooled is not None:
+            blocks = n // 4
+            if blocks <= 0:
+                self.pooled = None
+            elif int(self.pooled.shape[1]) > blocks:
+                self.pooled = mx.contiguous(self.pooled[:, :blocks])
+                evals.append(self.pooled)
+        if evals:
+            mx.eval(*evals)
 
     def append_pooled(self, fresh: mx.array) -> mx.array:
         """Append pooled block keys [B, n, DI] using chunked pre-allocation to avoid O(N) copies every 4 tokens."""

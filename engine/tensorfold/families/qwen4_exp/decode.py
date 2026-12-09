@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import Any, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -258,9 +258,11 @@ class FusedDecode:
                     mx.eval(*scales, conv_w)
                     self.ple_parts[id(ple)] = (kv, *scales, conv_w)
         # Keep per-row recurrent states by layer and stream for prefix rollback, plus each stream's first cache.
-        self.row_states: dict[int, list[tuple[mx.array, mx.array, int]]] = {}
+        self.row_states: dict[int, list[Any]] = {}
+        self.attn_tree_states: dict[int, Any] = {}
         self._last_heads: list[Any] = []
         self._pos: tuple[Any, Any] = (None, None)
+        self._pos_tree: tuple[Any, Any] = (None, None)
         # Queue each layer as soon as Python finishes building it (several streams; 0: build without queueing).
         self.eval_every = int(os.environ.get("R07_EVAL_EVERY", "1"))
         # One stream: the first layers queue alone, then every third (fewer buffer switches, same bits).
@@ -358,6 +360,161 @@ class FusedDecode:
             self.row_states[index] = [("opt", conv_rows, base_conv, old_ssm, projected, prev_proj)]
         return project(out, g.out_proj)
 
+    def _positions_tree(self, past: int, trunk: int, l1: int, l2: int) -> mx.array:
+        """Causal positions for a 2-branch tree: Branch 1 [past..past+l1) then Branch 2 [past+trunk..past+trunk+l2)."""
+
+        key = (past, trunk, l1, l2)
+        if self._pos_tree[0] != key:
+            pos = [*range(past, past + l1), *range(past + trunk, past + trunk + l2)]
+            self._pos_tree = (key, mx.array(pos, dtype=mx.int32))
+        return self._pos_tree[1]
+
+    @staticmethod
+    def parse_two_branch(parents: Sequence[int] | None) -> tuple[int, int, int] | None:
+        """Parse row parents into (fork_at, L1, L2) for a 2-branch tree, or None for linear chains."""
+
+        if parents is None:
+            return None
+        p = [int(x) for x in parents]
+        n = len(p)
+        if n == 0 or p[0] != -1:
+            raise ValueError(f"invalid tree parents: {parents!r}")
+        if p == list(range(-1, n - 1)):
+            return None
+        l1 = 1
+        while l1 < n and p[l1] == l1 - 1:
+            l1 += 1
+        if l1 >= n:
+            return None
+        fork_at = p[l1]
+        if not (0 <= fork_at < l1 - 1):
+            raise ValueError(f"unsupported branch fork {fork_at} for L1={l1}: {parents!r}")
+        for r in range(l1 + 1, n):
+            if p[r] != r - 1:
+                raise ValueError(f"FusedDecode only supports linear chains or 2-branch trees: {parents!r}")
+        return fork_at, l1, n - l1
+
+    def _gdn_tree(self, index: int, x: mx.array, cache: Any, fork_at: int, l1: int, l2: int) -> mx.array:
+        proj, conv_w, g = self.layers[index]["gdn"]
+        cfg = self.cfg
+        trunk = fork_at + 1
+        rows = l1 + l2
+        projected = project(x, proj)
+        if not gdn.opt_enabled():
+            cache.materialize()
+            conv_state = first(cache.conv) if cache.conv is not None else mx.zeros(
+                (cfg.linear_conv_kernel_dim - 1, conv_w.shape[0]), dtype=x.dtype)
+            ssm_state = first(cache.ssm) if cache.ssm is not None else None
+            kw = dict(nk=cfg.linear_num_key_heads, nv=cfg.linear_num_value_heads,
+                      dk=cfg.linear_key_head_dim, dv=cfg.linear_value_head_dim)
+            out1, conv1, ssm1 = gdn.gdn_step(projected[:l1], conv_state, ssm_state, conv_w, g.A_log, g.dt_bias,
+                                             g.norm.weight, self.eps, **kw)
+            out2, conv2, ssm2 = gdn.gdn_step(projected[l1:], conv1[fork_at], ssm1[fork_at], conv_w, g.A_log, g.dt_bias,
+                                             g.norm.weight, self.eps, **kw)
+            cache.conv, cache.ssm = conv1[l1 - 1:l1], ssm1[l1 - 1:l1]
+            cache.offset += rows
+            self.row_states[index] = [("stock_tree", fork_at, l1, l2, conv1, ssm1, conv2, ssm2)]
+            return project(mx.concatenate([out1, out2], axis=0), g.out_proj)
+
+        cache._gdn_mat = self._get_gdn_mat(index)
+        ckpt = gdn.ckpt_interval()
+        pending = getattr(cache, "_gdn_pending", None)
+        if pending is not None and (ckpt <= 0 or int(pending[1].shape[0]) >= max(1, ckpt)):
+            cache.materialize()
+            pending = None
+        cur_conv = first(cache.conv) if cache.conv is not None else mx.zeros(
+            (cfg.linear_conv_kernel_dim - 1, conv_w.shape[0]), dtype=x.dtype)
+        if pending is not None:
+            base_conv, prev_proj = pending
+            pr = int(prev_proj.shape[0])
+        else:
+            base_conv, prev_proj, pr = cur_conv, None, 0
+        old_ssm = cache.ssm
+        ssm_state = first(old_ssm) if old_ssm is not None else None
+        kw = dict(nk=cfg.linear_num_key_heads, nv=cfg.linear_num_value_heads,
+                  dk=cfg.linear_key_head_dim, dv=cfg.linear_value_head_dim)
+        p1_in = projected[:l1] if prev_proj is None else mx.concatenate([prev_proj, projected[:l1]], axis=0)
+        p2_pre = projected[:trunk] if prev_proj is None else mx.concatenate([prev_proj, projected[:trunk]], axis=0)
+        p2_in = mx.concatenate([p2_pre, projected[l1:]], axis=0)
+        out1, conv1_rows, _ = gdn.gdn_step_opt(
+            p1_in, base_conv, ssm_state, conv_w, g.A_log, g.dt_bias, g.norm.weight, self.eps,
+            **kw, replay_rows=pr, write_mode=0)
+        out2, conv2_rows, _ = gdn.gdn_step_opt(
+            p2_in, base_conv, ssm_state, conv_w, g.A_log, g.dt_bias, g.norm.weight, self.eps,
+            **kw, replay_rows=pr + trunk, write_mode=0)
+        cache.conv = conv1_rows[l1 - 1:l1]
+        cache.offset += rows
+        cache._gdn_pending = (base_conv, p1_in)
+        self.row_states[index] = [("opt_tree", fork_at, l1, l2, conv1_rows, conv2_rows, base_conv,
+                                   old_ssm, projected, prev_proj)]
+        return project(mx.concatenate([out1, out2], axis=0), g.out_proj)
+
+    def _attention_tree(self, index: int, x: mx.array, cache: Any, fork_at: int, l1: int, l2: int) -> mx.array:
+        proj, q_scale, k_scale, iq_scale, pool_scale, a = self.layers[index]["attn"]
+        cfg = self.cfg
+        rows = l1 + l2
+        trunk = fork_at + 1
+        heads, kv_heads, dims = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+        index_heads, index_dims = cfg.indexer_n_heads, cfg.indexer_head_dim
+        past = cache.offset
+        p = project(x, proj)
+        positions = self._positions_tree(past, trunk, l1, l2)
+        q, k, iq = attention.attn_prep(p, positions, q_scale, k_scale, iq_scale, self.eps, q_heads=heads,
+                                       kv_heads=kv_heads, head_dim=dims, index_heads=index_heads,
+                                       index_dim=index_dims, rotary_dim=cfg.rotary_dim, base=cfg.rope_theta)
+        at = heads * 2 * dims
+        v = p[:, at + kv_heads * dims: at + 2 * kv_heads * dims].reshape(rows, kv_heads, dims)
+        raw_key = p[:, at + 2 * kv_heads * dims + index_heads * index_dims:]
+
+        k1 = k[:l1].transpose(1, 0, 2)[None]
+        v1 = v[:l1].transpose(1, 0, 2)[None]
+        raw1_in = raw_key[:l1][None]
+        _, _, raw1 = cache.update(k1, v1, raw1_in)
+
+        k2_side = mx.contiguous(k[l1:].transpose(1, 0, 2)[None])
+        v2_side = mx.contiguous(v[l1:].transpose(1, 0, 2)[None])
+        raw2 = raw_key[l1:]
+
+        ratio, top = cfg.indexer_compress_ratio, a.indexer.top_blocks
+        ends1 = [past + r + 1 for r in range(l1)]
+        complete1 = [e // ratio for e in ends1]
+        ends2 = [past + trunk + r + 1 for r in range(l2)]
+        complete2 = [e // ratio for e in ends2]
+        ids1 = self._select(iq[:l1], raw1, cache, complete1, ends1, pool_scale, top) if complete1[-1] > top else None
+
+        ids2 = None
+        if complete2[-1] > top:
+            split = past + trunk
+            base_blocks = split // ratio
+            done = 0 if cache.pooled is None else int(cache.pooled.shape[1])
+            if done < base_blocks:
+                fresh = attention.index_pool(first(raw1), done, base_blocks, pool_scale, self.eps,
+                                             rotary_dim=cfg.rotary_dim, base=cfg.rope_theta)[None]
+                cache.append_pooled(fresh)
+            if complete2[-1] > base_blocks:
+                tail_start = base_blocks * ratio
+                tail_raw = mx.concatenate([raw1[0, tail_start:split], raw2], axis=0) if split > tail_start else raw2
+                tail_pooled = attention.index_pool(tail_raw, base_blocks, complete2[-1], pool_scale, self.eps,
+                                                  rotary_dim=cfg.rotary_dim, base=cfg.rope_theta, relative=True)
+                pooled2 = (mx.concatenate([first(cache.pooled)[:base_blocks], tail_pooled], axis=0)
+                           if base_blocks > 0 else tail_pooled)
+            else:
+                pooled2 = first(cache.pooled)[:complete2[-1]]
+            ids2 = attention.index_select(iq[l1:], pooled2, complete2, ends2, top=top)
+
+        sparse1 = [c > top for c in complete1]
+        counts1 = [ratio * top + e - ratio * c if sp else e for e, c, sp in zip(ends1, complete1, sparse1)]
+        sparse2 = [c > top for c in complete2]
+        counts2 = [ratio * top + e - ratio * c if sp else e for e, c, sp in zip(ends2, complete2, sparse2)]
+        parts1 = self.mtp_attn_parts if (self.fast_mtp and max(counts1) <= 512) else 16
+        parts2 = self.mtp_attn_parts if (self.fast_mtp and max(counts2) <= 512) else 16
+        gated1 = attention.attention_rows(q[:l1], cache.keys, cache.values, counts1, ids1, sparse1, a.scale,
+                                          parts=parts1, gate=p[:l1])
+        gated2 = attention.attention_rows_split(q[l1:], cache.keys, cache.values, k2_side, v2_side, past + trunk,
+                                                counts2, ids2, sparse2, a.scale, parts=parts2, gate=p[l1:])
+        self.attn_tree_states[index] = (fork_at, l1, l2, k2_side, v2_side, raw2[None])
+        return project(mx.concatenate([gated1, gated2], axis=0), a.o_proj)
+
     def _positions(self, past: int, rows: int) -> mx.array:
         """The rows' positions [R] int32, made once per forward (every attention layer is at the same offset)."""
 
@@ -368,6 +525,7 @@ class FusedDecode:
         return self._pos[1]
 
     def _attention(self, index: int, x: mx.array, cache: Any) -> mx.array:
+        self.attn_tree_states.pop(index, None)
         proj, q_scale, k_scale, iq_scale, pool_scale, a = self.layers[index]["attn"]
         cfg = self.cfg
         rows = x.shape[0]
@@ -467,31 +625,51 @@ class FusedDecode:
         return hn, mixed, gates
 
     # -- a step --------------------------------------------------------------------
-    def __call__(self, tokens: np.ndarray, cache: list[Any]) -> mx.array:
-        """Mixed hidden states [1, R, D] after the last layer for R consecutive tokens (batch 1, host ids)."""
+    def __call__(self, tokens: np.ndarray | mx.array, cache: list[Any],
+                 parents: Sequence[int] | None = None) -> mx.array:
+        """Mixed hidden states [1, R, D] after the last layer for R tokens (batch 1, linear or 2-branch tree)."""
 
         h = embed.embed_rows(tokens.reshape(-1), self.model.model.embed_tokens, tile=self.streams)   # [R, S*D]
-        return self.run(h, tokens, cache)
+        return self.run(h, tokens, cache, parents=parents)
 
-    def run(self, h: mx.array, tokens: np.ndarray | None, cache: list[Any], *, initial_pending: Any = _NONE) -> mx.array:
+    def run(self, h: mx.array, tokens: np.ndarray | mx.array | None, cache: list[Any],
+            parents: Sequence[int] | None = None, *, initial_pending: Any = _NONE) -> mx.array:
         """The layers and the final mixer from residual streams h [R, S*D]: mixed hidden states [1, R, D]."""
 
         model = self.model
+        tree = self.parse_two_branch(parents)
         self._last_heads = [cache[0]] if cache else []
         pending = initial_pending
-        for i, layer in enumerate(model.layers):
-            c = cache[i]
-            if "ple" in layer:
-                h = self._write_back(h, pending)
-                pending = _NONE
-                h = self._ple(layer.ple, h, tokens, c)
-            entry = self.layers[i]
-            h, mixed, inj = self._hc(h, pending, entry["attn_hc"])
-            out = self._gdn(i, mixed, c) if layer.is_linear else self._attention(i, mixed, c)
-            h, mixed, inj = self._hc(h, ("plain", (out,), inj), entry["mlp_hc"])
-            h, pending = self._moe(i, mixed, h, inj)
-            if self.eval_every and ((i + 1) % self.cadence == 0 or i < self.lead_layers):
-                mx.async_eval(h, *pending[1])
+        if tree is None:
+            for i, layer in enumerate(model.layers):
+                c = cache[i]
+                if "ple" in layer:
+                    h = self._write_back(h, pending)
+                    pending = _NONE
+                    h = self._ple(layer.ple, h, tokens, c)
+                entry = self.layers[i]
+                h, mixed, inj = self._hc(h, pending, entry["attn_hc"])
+                out = self._gdn(i, mixed, c) if layer.is_linear else self._attention(i, mixed, c)
+                h, mixed, inj = self._hc(h, ("plain", (out,), inj), entry["mlp_hc"])
+                h, pending = self._moe(i, mixed, h, inj)
+                if self.eval_every and ((i + 1) % self.cadence == 0 or i < self.lead_layers):
+                    mx.async_eval(h, *pending[1])
+        else:
+            fork_at, l1, l2 = tree
+            for i, layer in enumerate(model.layers):
+                c = cache[i]
+                if "ple" in layer:
+                    h = self._write_back(h, pending)
+                    pending = _NONE
+                    h = self._ple_tree(layer.ple, h, tokens, c, fork_at, l1, l2)
+                entry = self.layers[i]
+                h, mixed, inj = self._hc(h, pending, entry["attn_hc"])
+                out = (self._gdn_tree(i, mixed, c, fork_at, l1, l2)
+                       if layer.is_linear else self._attention_tree(i, mixed, c, fork_at, l1, l2))
+                h, mixed, inj = self._hc(h, ("plain", (out,), inj), entry["mlp_hc"])
+                h, pending = self._moe(i, mixed, h, inj)
+                if self.eval_every and ((i + 1) % self.cadence == 0 or i < self.lead_layers):
+                    mx.async_eval(h, *pending[1])
         h, mixed, _ = self._hc(h, pending, self.mixer)
         self.last_streams = h                                     # [R, S*D] before the final mixer (the MTP reads it)
         return mixed[None]
@@ -553,6 +731,65 @@ class FusedDecode:
         cache.ple_conv = conv_in[:, -ple.tail:]
         cache.ple_rollback = (history, tokens, conv_in)
         return self._ple_conv(ple, conv_in, gated, h)
+
+    def _ple_tree(self, ple: Any, h: mx.array, tokens: Any, cache: Any, fork_at: int, l1: int, l2: int) -> mx.array:
+        """model.PLELayer on a 2-branch tree h [L1 + L2, S*D], forking after row ``fork_at``."""
+
+        emb_mod = ple.ple_embedding
+        trunk = fork_at + 1
+        history = cache.history
+        if history is None:
+            history = np.full((1, emb_mod.context), emb_mod.eos, dtype=np.int64)
+        if isinstance(tokens, mx.array) and self.ple_tables.host is None:
+            tok_gpu = tokens.reshape(1, -1).astype(mx.uint32)
+            t1, t2 = tok_gpu[:, :l1], tok_gpu[:, l1:]
+            hist_gpu = ngram.gpu_ids(history)
+            hist_fork = ngram.join_history(hist_gpu, t1[:, :trunk], emb_mod.context)
+            ids1 = self.ple_hash(hist_gpu, t1)
+            ids2 = self.ple_hash(hist_fork, t2)
+            cache.history = ngram.join_history(hist_gpu, t1, emb_mod.context)
+            emb = embed.ple_lookup(mx.concatenate([ids1, ids2], axis=0), self.ple_tables)
+        else:
+            hint = getattr(self, "_host_window_hint", None)
+            if hint is not None and isinstance(tokens, mx.array) and hint[0].size == tokens.size:
+                _, pending_tok, drafts_obj = hint
+                if isinstance(drafts_obj, mx.array):
+                    d_arr = np.asarray(drafts_obj, dtype=np.int64).reshape(-1)
+                    tokens_np = np.empty((1, 1 + d_arr.size), dtype=np.int64)
+                    tokens_np[0, 0] = pending_tok
+                    tokens_np[0, 1:] = d_arr
+                else:
+                    tokens_np = np.array([[pending_tok, *[int(t) for t in drafts_obj]]], dtype=np.int64)
+            else:
+                tokens_np = np.asarray(tokens, dtype=np.int64).reshape(1, -1)
+            history = ngram.host_ids(history)
+            t1, t2 = tokens_np[:, :l1], tokens_np[:, l1:]
+            hist_fork = ngram.join_history(history, t1[:, :trunk], emb_mod.context)
+            cache.history = ngram.join_history(history, t1, emb_mod.context)
+            fast_bf16 = None
+            if (self.ple_tables.host is not None and self.ple_tables.scale == 1.0
+                    and (self.ple_tables.bits, self.ple_tables.group) == (4, 32) and self.ple_tables.dims == 128):
+                fn = getattr(self.ple_tables.host, "fast_decode_bf16", None)
+                if fn is not None:
+                    b1 = fn(emb_mod, history, t1)
+                    b2 = fn(emb_mod, hist_fork, t2)
+                    if b1 is not None and b2 is not None:
+                        emb = mx.concatenate([mx.array(b1).view(mx.bfloat16), mx.array(b2).view(mx.bfloat16)], axis=0)
+                        fast_bf16 = True
+            if fast_bf16 is None:
+                ids1 = emb_mod.ids(history, t1)[0]
+                ids2 = emb_mod.ids(hist_fork, t2)[0]
+                emb = embed.ple_lookup(np.concatenate([ids1, ids2], axis=0), self.ple_tables)
+        gated, normed = self._ple_gate(ple, emb, h)
+        tail = cache.ple_conv if cache.ple_conv is not None else mx.zeros((1, ple.tail, h.shape[-1]), h.dtype)
+        conv_in1 = mx.concatenate([tail, normed[:l1][None]], axis=1)
+        tail_fork = conv_in1[:, trunk:trunk + ple.tail]
+        conv_in2 = mx.concatenate([tail_fork, normed[l1:][None]], axis=1)
+        cache.ple_conv = conv_in1[:, -ple.tail:]
+        cache.ple_rollback = ("tree", fork_at, l1, l2, history, hist_fork, t1, t2, conv_in1, conv_in2)
+        out1 = self._ple_conv(ple, conv_in1, gated[:l1], h[:l1])
+        out2 = self._ple_conv(ple, conv_in2, gated[l1:], h[l1:])
+        return mx.concatenate([out1, out2], axis=0)
 
     def _ple_gate(self, ple: Any, emb: mx.array, h: mx.array) -> tuple[mx.array, mx.array]:
         """(gated, conv-normed) rows [R, S*D]: fused kernels when enabled or DENSE=='rows', else reference ops."""
@@ -726,38 +963,101 @@ class FusedDecode:
             outs.append(self._ple_conv(ple, conv_in, gated[s:e], h[s:e]))
         return mx.concatenate(outs)
 
-    def keep_rows(self, cache: list[Any], rows: int, keep: int) -> None:
-        """After a call on ``rows`` rows, make ``cache`` hold only its first ``keep`` rows."""
+    def keep_rows(self, cache: list[Any], rows: int, keep: int | Sequence[int]) -> None:
+        """After a call on ``rows`` rows, make ``cache`` hold only ``keep`` (prefix length or 2-branch path)."""
 
-        if keep == rows:
-            return
-        drop = rows - keep
+        if isinstance(keep, int):
+            if keep == rows:
+                return
+            is_prefix, keep_len, path = True, keep, list(range(keep))
+        else:
+            path = [int(x) for x in keep]
+            is_prefix = path == list(range(len(path)))
+            if is_prefix and len(path) == rows:
+                return
+            keep_len = len(path)
+        drop = rows - keep_len
         ratio = self.cfg.indexer_compress_ratio
         stream = next((b for b, head in enumerate(self._last_heads) if head is cache[0]), None)
         if stream is None:
             raise ValueError("keep_rows: this cache was not in the last forward")
+        ckpt = gdn.ckpt_interval()
+        max_pend = 1 if ckpt <= 0 else max(8, ckpt + 4)
         for i, layer in enumerate(self.model.layers):
             c = cache[i]
             if layer.is_linear:
                 rs = self.row_states[i][stream]
-                if rs[0] == "opt":
+                kind_rs = rs[0]
+                if kind_rs == "opt":
                     _, conv_rows, base_conv, base_ssm, cur_proj, prev_proj = rs
-                    c.conv = conv_rows[keep - 1:keep]
+                    c.conv = conv_rows[keep_len - 1:keep_len]
                     c.ssm = base_ssm
-                    kept_proj = cur_proj[:keep] if prev_proj is None else mx.concatenate([prev_proj, cur_proj[:keep]], axis=0)
+                    kept_proj = cur_proj[:keep_len] if prev_proj is None else mx.concatenate(
+                        [prev_proj, cur_proj[:keep_len]], axis=0)
                     c._gdn_pending = (base_conv, kept_proj)
                     c._gdn_mat = self._get_gdn_mat(i)
-                    max_pend = max(8, gdn.ckpt_interval() + 4)
                     if int(kept_proj.shape[0]) >= max_pend:
                         c.materialize()
+                elif kind_rs == "opt_tree":
+                    _, fork_at, l1, l2, conv1_rows, conv2_rows, base_conv, base_ssm, full_proj, prev_proj = rs
+                    trunk = fork_at + 1
+                    c.ssm = base_ssm
+                    if is_prefix:
+                        if keep_len > l1:
+                            raise ValueError(f"keep_rows: prefix {keep_len} > L1 {l1}")
+                        c.conv = conv1_rows[keep_len - 1:keep_len]
+                        branch_proj = full_proj[:keep_len]
+                    else:
+                        b2_k = keep_len - trunk
+                        if b2_k < 1 or b2_k > l2 or path != [*range(trunk), *range(l1, l1 + b2_k)]:
+                            raise ValueError(f"keep_rows: invalid 2-branch path {path} for fork_at={fork_at}, L1={l1}, L2={l2}")
+                        c.conv = conv2_rows[b2_k - 1:b2_k]
+                        branch_proj = mx.concatenate([full_proj[:trunk], full_proj[l1:l1 + b2_k]], axis=0)
+                    kept_proj = branch_proj if prev_proj is None else mx.concatenate([prev_proj, branch_proj], axis=0)
+                    c._gdn_pending = (base_conv, kept_proj)
+                    c._gdn_mat = self._get_gdn_mat(i)
+                    if int(kept_proj.shape[0]) >= max_pend:
+                        c.materialize()
+                elif kind_rs == "stock_tree":
+                    _, fork_at, l1, l2, conv1, ssm1, conv2, ssm2 = rs
+                    trunk = fork_at + 1
+                    if is_prefix:
+                        c.conv, c.ssm = conv1[keep_len - 1:keep_len], ssm1[keep_len - 1:keep_len]
+                    else:
+                        b2_k = keep_len - trunk
+                        c.conv, c.ssm = conv2[b2_k - 1:b2_k], ssm2[b2_k - 1:b2_k]
                 else:
                     _, conv_rows, ssm_rows, at = rs
-                    c.conv, c.ssm = conv_rows[at + keep - 1:at + keep], ssm_rows[at + keep - 1:at + keep]
+                    c.conv, c.ssm = conv_rows[at + keep_len - 1:at + keep_len], ssm_rows[at + keep_len - 1:at + keep_len]
                 c.offset -= drop
                 if "ple" in layer:
-                    history, tokens, conv_in = c.ple_rollback
                     ple = layer.ple
-                    c.history = ngram.join_history(history, tokens[:, :keep], ple.ple_embedding.context)
-                    c.ple_conv = conv_in[:, keep:keep + ple.tail]
+                    rb = c.ple_rollback
+                    if isinstance(rb, tuple) and len(rb) == 10 and rb[0] == "tree":
+                        _, fork_at, l1, l2, history_0, hist_fork, t1, t2, conv_in1, conv_in2 = rb
+                        trunk = fork_at + 1
+                        if is_prefix:
+                            c.history = ngram.join_history(history_0, t1[:, :keep_len], ple.ple_embedding.context)
+                            c.ple_conv = conv_in1[:, keep_len:keep_len + ple.tail]
+                        else:
+                            b2_k = keep_len - trunk
+                            c.history = ngram.join_history(hist_fork, t2[:, :b2_k], ple.ple_embedding.context)
+                            c.ple_conv = conv_in2[:, b2_k:b2_k + ple.tail]
+                    else:
+                        history, tokens, conv_in = rb
+                        c.history = ngram.join_history(history, tokens[:, :keep_len], ple.ple_embedding.context)
+                        c.ple_conv = conv_in[:, keep_len:keep_len + ple.tail]
             else:
-                c.trim(drop, ratio)
+                ts = self.attn_tree_states.pop(i, None)
+                if ts is not None:
+                    fork_at, l1, l2, k2_side, v2_side, raw2_b = ts
+                    trunk = fork_at + 1
+                    if is_prefix:
+                        if l1 > keep_len:
+                            c.trim(l1 - keep_len, ratio)
+                    else:
+                        b2_k = keep_len - trunk
+                        c.trim(l1 - trunk, ratio)
+                        c.update(k2_side[:, :, :b2_k], v2_side[:, :, :b2_k], raw2_b[:, :b2_k])
+                else:
+                    c.trim(drop, ratio)
