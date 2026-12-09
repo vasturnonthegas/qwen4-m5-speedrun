@@ -7,13 +7,28 @@ from typing import Sequence
 import mlx.core as mx
 
 MIN_ELEMENTS = 8
+_INTS_CACHE: dict[tuple[int, ...], mx.array] = {}
+_INTS_CACHE_LIMIT = 4096
 
 
 def ints(values: Sequence[int], dtype: mx.Dtype = mx.int32) -> mx.array:
     """``values`` as a kernel input, zero-padded to MIN_ELEMENTS (a kernel reads only its own entries)."""
 
+    n = len(values)
+    if dtype == mx.int32 and n <= 4:
+        key = tuple(int(v) for v in values)
+        hit = _INTS_CACHE.get(key)
+        if hit is not None:
+            return hit
+        out = list(key)
+        out += [0] * (MIN_ELEMENTS - n)
+        arr = mx.array(out, dtype=dtype)
+        mx.eval(arr)
+        if len(_INTS_CACHE) < _INTS_CACHE_LIMIT:
+            _INTS_CACHE[key] = arr
+        return arr
     out = [int(v) for v in values]
-    out += [0] * max(0, MIN_ELEMENTS - len(out))
+    out += [0] * max(0, MIN_ELEMENTS - n)
     return mx.array(out, dtype=dtype)
 
 

@@ -350,6 +350,131 @@ _GDN_PIPE_OPT = r"""
   }
 """
 
+_GDN_PIPE_OPT_Q2 = r"""
+  const uint t = thread_position_in_threadgroup.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int hv = int(threadgroup_position_in_grid.x);
+  const int hk = hv / (NV / NK);
+  const int PR = dims[0];
+  const int R = dims[1];
+  const int TOTAL = PR + R;
+  constexpr int C = 2 * NK * DK + NV * DV;
+  constexpr int PW = C + NV * DV + 2 * NV;
+  constexpr int RPS = DV / 32;
+  threadgroup float qs[PIPE][DK], ks[PIPE][DK], vs[PIPE][DV];
+  threadgroup float red[PIPE];
+  threadgroup float gates[PIPE][2];
+
+  int c = -1;
+  if (int(t) < DK) c = hk * DK + int(t);
+  else if (int(t) < 2 * DK) c = NK * DK + hk * DK + int(t) - DK;
+  else if (int(t) < 2 * DK + DV) c = 2 * NK * DK + hv * DV + int(t) - 2 * DK;
+  const bool writes_qk = (hv % (NV / NK)) == 0;
+
+  for (int r = 0; r < TOTAL; r++) {
+    if (c >= 0) {
+      float conv = 0.0f;
+      for (int tap = 0; tap < TAPS; tap++) {
+        const int at = r + tap;
+        const float xv = at < TAPS - 1 ? float(CS[at * C + c]) : float(P[(at - (TAPS - 1)) * PW + c]);
+        conv = fma(float(CW[c * TAPS + tap]), xv, conv);
+      }
+      const float act = bsilu(conv);
+      if (int(t) < DK) qs[r][t] = act;
+      else if (int(t) < 2 * DK) ks[r][int(t) - DK] = act;
+      else vs[r][int(t) - 2 * DK] = act;
+      if (r >= PR && (c < 2 * NK * DK ? writes_qk : true)) {
+        const int lr = r - PR;
+        for (int j = 0; j < TAPS - 1; j++) {
+          const int at = r + 1 + j;
+          CSO[(lr * (TAPS - 1) + j) * C + c] = at < TAPS - 1 ? CS[at * C + c] : P[(at - (TAPS - 1)) * PW + c];
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int idx = int(sg); idx < 2 * TOTAL; idx += 32) {
+    const int r = idx / 2;
+    const bool isq = (idx % 2) == 0;
+    threadgroup float* x = isq ? qs[r] : ks[r];
+    float ss = 0.0f;
+    for (int i = 0; i < DK / 32; i++) {
+      const float v = x[lane * (DK / 32) + i];
+      ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    const float inv = metal::rsqrt(ss + 1e-6f) * (isq ? metal::rsqrt(float(DK)) : 1.0f);
+    for (int i = 0; i < DK / 32; i++) x[lane * (DK / 32) + i] *= inv;
+  }
+  if (int(sg) < TOTAL && lane == 0) {
+    const int r = int(sg);
+    const float b = float(P[r * PW + C + NV * DV + hv]);
+    const float a = float(P[r * PW + C + NV * DV + NV + hv]);
+    gates[r][0] = metal::exp(-metal::exp(float(ALOG[hv])) * fsoftplus(a + float(DT[hv])));
+    gates[r][1] = bsig(b);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float4 state[RPS];
+  const size_t sbase = (size_t(hv) * DV + sg * RPS) * (DK / 4) + lane;
+  if (HAS_STATE) {
+    for (int j = 0; j < RPS; j++) {
+      const size_t off = sbase + size_t(j) * (DK / 4);
+      if (STATE_FMT == 0) state[j] = ((const device float4*)SIN)[off];
+      else if (STATE_FMT == 1) state[j] = float4(((const device half4*)SIN)[off]);
+      else state[j] = float4(((const device bfloat4*)SIN)[off]);
+    }
+  } else {
+    for (int j = 0; j < RPS; j++) state[j] = float4(0.0f);
+  }
+
+  for (int r = 0; r < TOTAL; r++) {
+    const float g = gates[r][0], beta = gates[r][1];
+    const float4 kk = float4(ks[r][lane * 4], ks[r][lane * 4 + 1], ks[r][lane * 4 + 2], ks[r][lane * 4 + 3]);
+    const float4 qq = float4(qs[r][lane * 4], qs[r][lane * 4 + 1], qs[r][lane * 4 + 2], qs[r][lane * 4 + 3]);
+    const bool is_live = (r >= PR);
+    const int lr = r - PR;
+    for (int j = 0; j < RPS; j++) {
+      const int dv = int(sg) * RPS + j;
+      float4 st = state[j] * g;
+      float kv = simd_sum(dot(st, kk));
+      const float delta = (vs[r][dv] - kv) * beta;
+      st = fma(kk, float4(delta), st);
+      if (STATE_FMT == 1) st = float4(half4(st));
+      else if (STATE_FMT == 2) st = float4(bfloat4(st));
+      state[j] = st;
+      if (is_live) {
+        float out = simd_sum(dot(st, qq));
+        if (lane == 0) vs[lr][dv] = float(bfloat(out));
+      }
+      if ((WRITE_MODE == 1 && r == TOTAL - 1) || (WRITE_MODE == 2 && r == PR - 1)) {
+        const size_t off = sbase + size_t(j) * (DK / 4);
+        if (STATE_FMT == 0) ((device float4*)SO)[off] = st;
+        else if (STATE_FMT == 1) ((device half4*)SO)[off] = half4(st);
+        else ((device bfloat4*)SO)[off] = bfloat4(st);
+      }
+    }
+  }
+  if (R > 0) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(sg) < R) {
+      float ss = 0.0f;
+      for (int i = 0; i < DV / 32; i++) { const float v = vs[sg][lane * (DV / 32) + i]; ss = fma(v, v, ss); }
+      ss = simd_sum(ss);
+      if (lane == 0) red[sg] = metal::rsqrt(ss / float(DV) + eps[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(t) < DV) {
+      for (int lr = 0; lr < R; lr++) {
+        const float y = float(bfloat(float(NW[t]) * float(bfloat(vs[lr][t] * red[lr]))));
+        const float z = float(P[(PR + lr) * PW + C + hv * DV + int(t)]);
+        OUT[lr * NV * DV + hv * DV + int(t)] = bfloat(y * fsig(z));
+      }
+    }
+  }
+"""
+
 _GDN_STEP_OPT = r"""
   const uint t = thread_position_in_threadgroup.x;
   const uint lane = thread_index_in_simdgroup;
@@ -602,23 +727,27 @@ _GDN_GATED_NORM = r"""
 
 PIPE_ROWS = 4
 _FMT_MAP = {"fp32": (0, mx.float32), "fp16": (1, mx.float16), "bf16": (2, mx.bfloat16)}
+_STATE_FORMAT = _FMT_MAP.get(os.environ.get("R07_GDN_STATE", "fp16").lower(), (1, mx.float16))
+_OPT_ENABLED = os.environ.get("R07_GDN_OPT", "1") != "0"
+_CKPT_INTERVAL = int(os.environ.get("R07_GDN_CKPT", "8"))
+_SPLIT_FACTOR = int(os.environ.get("R07_GDN_SPLIT", "1"))
+_Q2_GDN_OPT = os.environ.get("Q2_GDN_OPT", "1") != "0"
 
 
 def state_format() -> tuple[int, mx.Dtype]:
-    name = os.environ.get("R07_GDN_STATE", "fp16").lower()
-    return _FMT_MAP.get(name, (1, mx.float16))
+    return _STATE_FORMAT
 
 
 def opt_enabled() -> bool:
-    return os.environ.get("R07_GDN_OPT", "1") != "0"
+    return _OPT_ENABLED
 
 
 def ckpt_interval() -> int:
-    return int(os.environ.get("R07_GDN_CKPT", "8"))
+    return _CKPT_INTERVAL
 
 
 def split_factor() -> int:
-    return int(os.environ.get("R07_GDN_SPLIT", "1"))
+    return _SPLIT_FACTOR
 
 
 def held(rows: int) -> int:
@@ -698,6 +827,20 @@ def gdn_step_opt(projected: mx.array, conv_state: mx.array, ssm_state: mx.array 
             template=[("NK", nk), ("NV", nv), ("DK", dk), ("DV", dv)],
             grid=(nv * 32, live, 1), threadgroup=(32, 1, 1),
             output_shapes=[out_shape], output_dtypes=[mx.bfloat16])[0]
+        return out, conv_rows, ssm_out
+
+    if _Q2_GDN_OPT and total <= 20:
+        pipe_cap = 4 if total <= 4 else (8 if total <= 8 else (16 if total <= 16 else 20))
+        run = kernel("q2_gdn_pipe_opt", _GDN_PIPE_OPT_Q2,
+                     ["P", "CS", "SIN", "CW", "ALOG", "DT", "NW", "eps", "dims"], ["OUT", "CSO", "SO"])
+        out, conv_rows, ssm_out = run(
+            inputs=[projected, conv_state, state, conv_weight, a_log, dt_bias, norm_weight, eps, dims_arr],
+            template=[("NK", nk), ("NV", nv), ("DK", dk), ("DV", dv), ("TAPS", taps),
+                      ("HAS_STATE", int(has_state)), ("PIPE", pipe_cap),
+                      ("WRITE_MODE", write_mode), ("STATE_FMT", fmt_id)],
+            grid=(nv * 1024, 1, 1), threadgroup=(1024, 1, 1),
+            output_shapes=[out_shape, cso_shape, so_shape],
+            output_dtypes=[mx.bfloat16, conv_state.dtype, fmt_dtype])
         return out, conv_rows, ssm_out
 
     if total <= 8:

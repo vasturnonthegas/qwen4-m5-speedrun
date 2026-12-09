@@ -44,12 +44,15 @@ class MTPDrafts:
         dims = wide // head.streams
         if rows <= self.fused_rows:
             # Fuse embedding rows and centred norms, then run both projections through ``project`` (or native qmv).
-            from tensorfold.kernels.qwen.flash_next.v1 import embed
+            from tensorfold.kernels.qwen.flash_next.v1 import embed, hc
             from tensorfold.families.qwen4_exp.decode import project
 
             eps = self.mtp_fused.eps
-            emb = embed.embed_rows(tokens, self.model.model.embed_tokens)                      # [n, D]
-            emb_norm = embed.rms_norm_rows(emb, self._mtp_scales[0], eps)
+            if embed._Q2_EMBED_OPT:
+                emb_norm = embed.embed_rms_norm_rows(tokens, self.model.model.embed_tokens, self._mtp_scales[0], eps)
+            else:
+                emb = embed.embed_rows(tokens, self.model.model.embed_tokens)                      # [n, D]
+                emb_norm = embed.rms_norm_rows(emb, self._mtp_scales[0], eps)
             if self._mtp_fast_step and rows <= 4 and isinstance(head.fc_embedding, nn.QuantizedLinear):
                 e = head.fc_embedding(emb_norm)
             else:
@@ -59,8 +62,12 @@ class MTPDrafts:
                 hs = head.fc_hidden(normed)
             else:
                 hs = project(normed, head.fc_hidden)
-            x = (e[:, None, :] + hs.reshape(rows, head.streams, dims)).reshape(rows, wide)
-            mixed = self.mtp_fused.run(x, None, [mtp_cache])
+            if hc._Q2_HC_OPT and self.mtp_fused.layers[0]["attn_hc"].m5 is not None:
+                mixed = self.mtp_fused.run(hs.reshape(rows, wide), None, [mtp_cache],
+                                           initial_pending=("add_broadcast", (e,), None))
+            else:
+                x = (e[:, None, :] + hs.reshape(rows, head.streams, dims)).reshape(rows, wide)
+                mixed = self.mtp_fused.run(x, None, [mtp_cache])
             return mixed, self.mtp_fused.last_streams
         ids = tokens.astype(mx.int32) if isinstance(tokens, mx.array) else mx.array(tokens, dtype=mx.int32)
         emb = self.model.model.embed_tokens(ids)                                            # [n, D]

@@ -14,6 +14,14 @@ ROW_BLOCK = 32         # rows per threadgroup above 32 rows (one 32-row op per w
 NT = 32                # output columns per simdgroup tile
 BITS = (2, 3, 4, 5, 6, 8)   # weight widths the lane matmul takes (MLX affine; all but 4-bit in groups of 64)
 
+_R07_LANE_OPT = os.environ.get("R07_LANE_OPT", "1") != "0"
+_R07_LANE_FUSE_MAXM_ENV = os.environ.get("R07_LANE_FUSE_MAXM", "")
+_R07_LANE_FUSE_MAXM = int(_R07_LANE_FUSE_MAXM_ENV) if _R07_LANE_FUSE_MAXM_ENV else 4
+_R07_LANE_LMHEAD_SK2 = os.environ.get("R07_LANE_LMHEAD_SK2", "1") == "1"
+_Q2_LANE_OPT = os.environ.get("Q2_LANE_OPT", "1") != "0"
+_Q2_LANE_FUSE_SMALL = 4
+_Q2_LANE_FUSE_LARGE = 4
+
 _HEADER = r"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
@@ -366,7 +374,8 @@ def _kernel(name: str) -> Any:
 _mdims_cache: dict[tuple[int, int], mx.array] = {}
 _xs_cache: dict[Any, tuple[mx.array, mx.array]] = {}
 _xs_simd_cache: dict[Any, tuple[mx.array, mx.array]] = {}
-_dummy_xs: mx.array | None = None
+_sk_cache: dict[tuple[int, int], int] = {}
+_dummy_xs: mx.array = mx.zeros((1,), dtype=mx.float32)
 
 
 def _mdims(m: int, mp: int) -> mx.array:
@@ -449,7 +458,10 @@ def lane_matmul(x: mx.array, weight: mx.array, sbt: mx.array, *, tiled: bool = F
     M = int(x2.shape[0])
     if M > MAX_ROWS:
         raise ValueError(f"lane_matmul takes at most {MAX_ROWS} rows, got {M}")
-    bits = weight_bits(weight, K)
+    words = int(weight.shape[1])
+    if K <= 0 or (words * 32) % K:
+        raise ValueError(f"a packed weight of {words} words a row does not fit K = {K}")
+    bits = (words * 32) // K
     if not reads(bits, group):
         raise ValueError(f"lane_matmul takes {'/'.join(map(str, BITS))}-bit weights in groups of 32 or 64, "
                          f"got {bits}-bit in groups of {group}")
@@ -463,21 +475,28 @@ def lane_matmul(x: mx.array, weight: mx.array, sbt: mx.array, *, tiled: bool = F
     MP = 16 * ((M + 15) // 16)
     KG = K // group
     mdims = _mdims(M, MP)
-    sk = int(sk) if sk else split_k(N, K)       # a column's bits follow K and sk (lane_fuse's stacks)
+    if sk:
+        sk = int(sk)
+    else:
+        sk_key = (N, K)
+        sk = _sk_cache.get(sk_key)
+        if sk is None:
+            sk = _sk_cache[sk_key] = split_k(N, K)       # a column's bits follow K and sk (lane_fuse's stacks)
     nt = int(nt) if tiled else NT
     block = MP if MP <= ROW_BLOCK else ROW_BLOCK
     edge = int(MP % block != 0)     # a bound check only where the last block passes MP (33-48, 65-80, 97-112 rows)
 
-    # R07 fast path: 4-bit tiled NT=32 with fused simd_sum xsum (M<=4) + HALF_ROWS (M<=8) + matching simd_sum xsum (M>=5)
-    if (os.environ.get("R07_LANE_OPT", "1") != "0" and bits == 4 and tiled and nt == 32
-            and group in (32, 64) and N % 32 == 0):
-        global _dummy_xs
-        fuse_max = int(os.environ.get("R07_LANE_FUSE_MAXM", "4"))
+    # R07 fast path: 4-bit tiled NT=32 with fused simd_sum xsum + HALF_ROWS (M<=8) + matching simd_sum xsum
+    if _R07_LANE_OPT and bits == 4 and tiled and nt == 32 and group in (32, 64) and N % 32 == 0:
+        if _R07_LANE_FUSE_MAXM_ENV:
+            fuse_max = _R07_LANE_FUSE_MAXM
+        elif _Q2_LANE_OPT:
+            fuse_max = _Q2_LANE_FUSE_SMALL if N <= 4096 else _Q2_LANE_FUSE_LARGE
+        else:
+            fuse_max = 4
         fuse_xs = int(M <= fuse_max)
         half_rows = int(M <= 8)
         if fuse_xs:
-            if _dummy_xs is None:
-                _dummy_xs = mx.zeros((1,), dtype=mx.float32)
             xs = _dummy_xs
         else:
             skey = (id(x), group, MP)
@@ -491,7 +510,7 @@ def lane_matmul(x: mx.array, weight: mx.array, sbt: mx.array, *, tiled: bool = F
                 _xs_simd_cache[skey] = (x, xs)
                 while len(_xs_simd_cache) > 4:
                     _xs_simd_cache.pop(next(iter(_xs_simd_cache)))
-        if os.environ.get("R07_LANE_LMHEAD_SK2", "1") == "1" and N >= 65536 and sk == 1 and KG >= 16:
+        if _R07_LANE_LMHEAD_SK2 and N >= 65536 and sk == 1 and KG >= 16:
             sk = 2
         y = _kernel("main_tiled_opt")(
             inputs=[x2, xs, weight, sbt, mdims],
@@ -525,8 +544,8 @@ def lane_matmul(x: mx.array, weight: mx.array, sbt: mx.array, *, tiled: bool = F
                               output_shapes=[(M, N)], output_dtypes=[mx.bfloat16])[0]
         return y.reshape(*lead, N)
     if nt == 64:
-        kname = "coop_opt" if os.environ.get("R07_LANE_OPT", "1") != "0" else "coop"
-        if kname == "coop_opt" and os.environ.get("R07_LANE_LMHEAD_SK2", "1") == "1" and N >= 65536 and sk == 1 and KG >= 16:
+        kname = "coop_opt" if _R07_LANE_OPT else "coop"
+        if kname == "coop_opt" and _R07_LANE_LMHEAD_SK2 and N >= 65536 and sk == 1 and KG >= 16:
             sk = 2
         y = _kernel(kname)(inputs=[x2, xs, weight, sbt, mdims],
                            template=[("TMR", block // 16), ("N", N), ("K", K), ("SK", sk), ("GS", group),

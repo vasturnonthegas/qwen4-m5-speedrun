@@ -35,6 +35,8 @@ _MPP_HEADER = r"""
 using namespace mpp::tensor_ops;
 """
 
+_Q2_LMHEAD_OPT = os.environ.get("Q2_LMHEAD_OPT", "1") != "0"
+
 # ---------------------------------------------------------------------------
 # M1: Fused 4-bit (GS=32 or 64) mpp::tensor_ops (_COOP 64-col) + FUSED XSUM + in-TG argmax!
 # ZERO _XSUM kernel launch, ZERO XS DRAM traffic, ZERO logit DRAM write, 100.00% bit-exact!
@@ -190,6 +192,95 @@ _M2_1SG_SRC = r"""
 """
 
 # ---------------------------------------------------------------------------
+# Q2 M2_4SG: 4 simdgroups (4 KB TG SRAM) + pre-interleaved 2-bit weights + coop HSUM
+# ---------------------------------------------------------------------------
+_M2_4SG_SRC = r"""
+  const ushort lane = thread_index_in_simdgroup;
+  const ushort sg = simdgroup_index_in_threadgroup;
+  const int M = mdims[0];
+  constexpr int KG = K / 64;
+  constexpr int NTILES = N / 32;
+  const int tile = threadgroup_position_in_grid.x * 4 + int(sg);
+
+  threadgroup float hsum_sh[16];
+  for (int m = int(sg); m < M; m += 4) {
+    float s = 0.0f;
+    const device bfloat* xp = X + (int64_t)m * K;
+    for (int k = int(lane); k < K; k += 32) s += float(xp[k]);
+    float tot = simd_sum(s);
+    if (lane == 0) hsum_sh[m] = 7.0f * tot;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tile >= NTILES) return;
+  const int n0 = tile * 32;
+
+  const short qid = lane >> 2;
+  const short fm = (qid & 4) | ((lane >> 1) & 3);
+  const short fn = ((qid & 2) | (lane & 1)) * 4;
+  const float hs0 = (int(fm) < M) ? hsum_sh[fm] : 0.0f;
+  const float hs1 = (int(fm) + 8 < M) ? hsum_sh[fm + 8] : 0.0f;
+
+  constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA((device bfloat*)X, dextents<int32_t, 2>(K, M));
+  threadgroup uint stage_all[4][32 * 8];
+  threadgroup uint* stage = stage_all[sg];
+  tensor<threadgroup uint4b_format, dextents<int32_t, 2>, tensor_inline> b((threadgroup uchar*)stage, dextents<int32_t, 2>(64, 32));
+  auto a0 = tA.slice(0, 0);
+  auto P = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b), float>();
+  for (int i = 0; i < 16; i++) P[i] = 0.0f;
+
+  const device uint4* W4 = (const device uint4*)W2;
+  const int64_t tile_base = (int64_t)tile * KG * 32;
+  for (int g = 0; g < KG; g++) {
+    const uint4 wv = W4[tile_base + (int64_t)g * 32 + lane];
+    uint ws[4] = {wv.x, wv.y, wv.z, wv.w};
+    #pragma unroll
+    for (int k = 0; k < 4; k++) {
+      const uint u = ws[k];
+      const uint b0e = u & 0x11111111u;
+      const uint b1e = (u >> 1) & 0x11111111u;
+      stage[lane * 8 + 2 * k] = b0e * 5u + b1e * 9u;
+      const uint b0o = (u >> 2) & 0x11111111u;
+      const uint b1o = (u >> 3) & 0x11111111u;
+      stage[lane * 8 + 2 * k + 1] = b0o * 5u + b1o * 9u;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    auto a = tA.slice(g * 64, 0);
+    op.run(a, b, P);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup half* sh = (threadgroup half*)stage;
+  float a_col[2][4];
+  for (int f = 0; f < 2; f++)
+    for (int j = 0; j < 4; j++)
+      a_col[f][j] = float(ALPHA[n0 + f * 16 + fn + j]);
+  for (int f = 0; f < 2; f++)
+    for (int r = 0; r < 2; r++) {
+      const int m = fm + 8 * r;
+      const float hs = r ? hs1 : hs0;
+      for (int j = 0; j < 4; j++) {
+        float val = a_col[f][j] * (P[f * 8 + r * 4 + j] - hs);
+        sh[m * 32 + f * 16 + fn + j] = half(val);
+      }
+    }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (int(lane) < M) {
+    const int m = int(lane);
+    const threadgroup half* rowp = sh + m * 32;
+    half bv = half(-65504.0f);
+    uint bi = 0xFFFFFFFFu;
+    for (int c = 0; c < 32; c++) {
+      half v = rowp[c];
+      if (v > bv) { bv = v; bi = uint(c * NTILES + tile); }
+    }
+    CAND_V[m * NTILES + tile] = float(bv);
+    CAND_I[m * NTILES + tile] = bi;
+  }
+"""
+
+# ---------------------------------------------------------------------------
 # M2_R1: Ultra-fast R=1 half4 2-bit Lloyd-Max (0.445 ms full, 0.197 ms dhead!)
 # ---------------------------------------------------------------------------
 _M2_R1_HALF4_SRC = r"""
@@ -234,6 +325,63 @@ _M2_R1_HALF4_SRC = r"""
         uint byte_v = (u >> (8 * q)) & 255u;
         half4 w = half4(lut2[byte_v & 15u], lut2[byte_v >> 4]);
         acc = fma(w, sh_h[off + q], acc);
+      }
+    }
+    float part = float(acc.x) + float(acc.y) + float(acc.z) + float(acc.w);
+    float dot = simd_sum(part) * alpha;
+    if (dot > bv) { bv = dot; bi = row; }
+  }
+
+  if (lane == 0) {
+    const uint out_idx = tgid * NSG + sg;
+    CAND_V[out_idx] = bv;
+    CAND_I[out_idx] = bi;
+  }
+"""
+
+_M2_R1_OPT_SRC = r"""
+  constexpr uint D = 2048;
+  constexpr uint NSG = 8;
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint tgid = threadgroup_position_in_grid.x;
+  const uint ntgs = threadgroups_per_grid.x;
+  const uint V = dims[0];
+
+  const uint k4_base = lane * 16u;
+  half4 h_reg[16];
+  #pragma unroll
+  for (uint i = 0; i < 16u; i++) {
+    const uint base = (k4_base + i) * 4u;
+    h_reg[i] = half4(half(H[base + 0]), half(H[base + 1]), half(H[base + 2]), half(H[base + 3]));
+  }
+  threadgroup half2 lut2[16];
+  if (tid < 16u) {
+    constexpr half L[4] = {half(-7.0f), half(-2.0f), half(2.0f), half(7.0f)};
+    lut2[tid] = half2(L[tid & 3u], L[(tid >> 2) & 3u]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float bv = -INFINITY;
+  uint bi = 0xFFFFFFFFu;
+  const device uint4* W4 = (const device uint4*)W2;
+  const uint stride = ntgs * NSG;
+
+  for (uint row = tgid * NSG + sg; row < V; row += stride) {
+    const uint4 wv = W4[size_t(row) * 32 + lane];
+    const float alpha = float(ALPHA[row]);
+    uint ws[4] = {wv.x, wv.y, wv.z, wv.w};
+    half4 acc = half4(0.0h);
+    #pragma unroll
+    for (uint wi = 0; wi < 4u; wi++) {
+      uint u = ws[wi];
+      const uint off = wi * 4u;
+      #pragma unroll
+      for (uint q = 0; q < 4u; q++) {
+        uint byte_v = (u >> (8u * q)) & 255u;
+        half4 w = half4(lut2[byte_v & 15u], lut2[byte_v >> 4]);
+        acc = fma(w, h_reg[off + q], acc);
       }
     }
     float part = float(acc.x) + float(acc.y) + float(acc.z) + float(acc.w);
@@ -322,6 +470,95 @@ _M3_1SG_SRC = r"""
     }
     CAND_V[m * ntgs + tile] = float(bv);
     CAND_I[m * ntgs + tile] = bi;
+  }
+"""
+
+# ---------------------------------------------------------------------------
+# Q2 M2_4SG: 4 simdgroups (4 KB TG SRAM) + pre-interleaved 2-bit weights + coop HSUM
+# ---------------------------------------------------------------------------
+_M2_4SG_SRC = r"""
+  const ushort lane = thread_index_in_simdgroup;
+  const ushort sg = simdgroup_index_in_threadgroup;
+  const int M = mdims[0];
+  constexpr int KG = K / 64;
+  constexpr int NTILES = N / 32;
+  const int tile = threadgroup_position_in_grid.x * 4 + int(sg);
+
+  threadgroup float hsum_sh[16];
+  for (int m = int(sg); m < M; m += 4) {
+    float s = 0.0f;
+    const device bfloat* xp = X + (int64_t)m * K;
+    for (int k = int(lane); k < K; k += 32) s += float(xp[k]);
+    float tot = simd_sum(s);
+    if (lane == 0) hsum_sh[m] = 7.0f * tot;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tile >= NTILES) return;
+  const int n0 = tile * 32;
+
+  const short qid = lane >> 2;
+  const short fm = (qid & 4) | ((lane >> 1) & 3);
+  const short fn = ((qid & 2) | (lane & 1)) * 4;
+  const float hs0 = (int(fm) < M) ? hsum_sh[fm] : 0.0f;
+  const float hs1 = (int(fm) + 8 < M) ? hsum_sh[fm + 8] : 0.0f;
+
+  constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA((device bfloat*)X, dextents<int32_t, 2>(K, M));
+  threadgroup uint stage_all[4][32 * 8];
+  threadgroup uint* stage = stage_all[sg];
+  tensor<threadgroup uint4b_format, dextents<int32_t, 2>, tensor_inline> b((threadgroup uchar*)stage, dextents<int32_t, 2>(64, 32));
+  auto a0 = tA.slice(0, 0);
+  auto P = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b), float>();
+  for (int i = 0; i < 16; i++) P[i] = 0.0f;
+
+  const device uint4* W4 = (const device uint4*)W2;
+  const int64_t tile_base = (int64_t)tile * KG * 32;
+  for (int g = 0; g < KG; g++) {
+    const uint4 wv = W4[tile_base + (int64_t)g * 32 + lane];
+    uint ws[4] = {wv.x, wv.y, wv.z, wv.w};
+    #pragma unroll
+    for (int k = 0; k < 4; k++) {
+      const uint u = ws[k];
+      const uint b0e = u & 0x11111111u;
+      const uint b1e = (u >> 1) & 0x11111111u;
+      stage[lane * 8 + 2 * k] = b0e * 5u + b1e * 9u;
+      const uint b0o = (u >> 2) & 0x11111111u;
+      const uint b1o = (u >> 3) & 0x11111111u;
+      stage[lane * 8 + 2 * k + 1] = b0o * 5u + b1o * 9u;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    auto a = tA.slice(g * 64, 0);
+    op.run(a, b, P);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup half* sh = (threadgroup half*)stage;
+  float a_col[2][4];
+  for (int f = 0; f < 2; f++)
+    for (int j = 0; j < 4; j++)
+      a_col[f][j] = float(ALPHA[n0 + f * 16 + fn + j]);
+  for (int f = 0; f < 2; f++)
+    for (int r = 0; r < 2; r++) {
+      const int m = fm + 8 * r;
+      const float hs = r ? hs1 : hs0;
+      for (int j = 0; j < 4; j++) {
+        float val = a_col[f][j] * (P[f * 8 + r * 4 + j] - hs);
+        sh[m * 32 + f * 16 + fn + j] = half(val);
+      }
+    }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (int(lane) < M) {
+    const int m = int(lane);
+    const threadgroup half* rowp = sh + m * 32;
+    half bv = half(-65504.0f);
+    uint bi = 0xFFFFFFFFu;
+    for (int c = 0; c < 32; c++) {
+      half v = rowp[c];
+      if (v > bv) { bv = v; bi = uint(c * NTILES + tile); }
+    }
+    CAND_V[m * NTILES + tile] = float(bv);
+    CAND_I[m * NTILES + tile] = bi;
   }
 """
 
@@ -424,9 +661,23 @@ _FAST_VERIFY4_3TIER_SRC = r"""
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint n_ver = min(atomic_load_explicit(&n_picks, memory_order_relaxed), MAX_K);
 
-  threadgroup bfloat sh_h[D];
-  for (uint i = tid; i < D; i += TG) sh_h[i] = H[size_t(r) * D + i];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  constexpr uint SB_ROW = D / GS;
+  const device uint4* H4 = (const device uint4*)(H + size_t(r) * D);
+  uint4 h_p0[4], h_p1[4];
+  float sum_h0 = 0.0f, sum_h1 = 0.0f;
+  #pragma unroll
+  for (uint wi = 0; wi < 4u; wi++) {
+    uint4 hv0 = H4[(lane * 32u) / 8u + wi];
+    uint4 hv1 = H4[((32u + lane) * 32u) / 8u + wi];
+    h_p0[wi] = hv0;
+    h_p1[wi] = hv1;
+    const vec<bfloat, 8> b0 = as_type<vec<bfloat, 8>>(hv0);
+    const vec<bfloat, 8> b1 = as_type<vec<bfloat, 8>>(hv1);
+    sum_h0 += ((float(b0[0]) + float(b0[1]) + float(b0[2]) + float(b0[3]))
+               + (float(b0[4]) + float(b0[5]) + float(b0[6]) + float(b0[7])));
+    sum_h1 += ((float(b1[0]) + float(b1[1]) + float(b1[2]) + float(b1[3]))
+               + (float(b1[4]) + float(b1[5]) + float(b1[6]) + float(b1[7])));
+  }
 
   float best_v = -INFINITY;
   uint best_id = 0xFFFFFFFFu;
@@ -435,32 +686,29 @@ _FAST_VERIFY4_3TIER_SRC = r"""
     uint row = picks[ci];
     if (row == 0xFFFFFFFFu) continue;
     const size_t w_base = size_t(row) * 64;
+    const size_t sb_base = size_t(row) * SB_ROW;
     float acc = 0.0f;
     for (uint p = 0; p < 2; p++) {
       const uint g = p * 32 + lane;
+      const uint sbg = (GS == 64u) ? (g >> 1) : g;
       const uint4 wv = W4[w_base + g];
-      const float sc = float(S[w_base + g]);
-      const float bi = float(B[w_base + g]);
-      const threadgroup bfloat* hp = sh_h + g * 32;
+      const float sc = float(S[sb_base + sbg]);
+      const float bi = float(B[sb_base + sbg]);
       uint words[4] = {wv.x, wv.y, wv.z, wv.w};
-      float sum_q = 0.0f, sum_h = 0.0f;
+      const float sum_h = (p == 0u) ? sum_h0 : sum_h1;
+      float sum_q = 0.0f;
       #pragma unroll
-      for (uint wi = 0; wi < 4; wi++) {
+      for (uint wi = 0; wi < 4u; wi++) {
         uint u = words[wi];
-        const uint off = wi * 8;
-        float h0 = float(hp[off + 0]); float h1 = float(hp[off + 1]);
-        float h2 = float(hp[off + 2]); float h3 = float(hp[off + 3]);
-        float h4 = float(hp[off + 4]); float h5 = float(hp[off + 5]);
-        float h6 = float(hp[off + 6]); float h7 = float(hp[off + 7]);
-        sum_h += (h0 + h1 + h2 + h3) + (h4 + h5 + h6 + h7);
-        sum_q = fma(float((u >>  0) & 15u), h0, sum_q);
-        sum_q = fma(float((u >>  4) & 15u), h1, sum_q);
-        sum_q = fma(float((u >>  8) & 15u), h2, sum_q);
-        sum_q = fma(float((u >> 12) & 15u), h3, sum_q);
-        sum_q = fma(float((u >> 16) & 15u), h4, sum_q);
-        sum_q = fma(float((u >> 20) & 15u), h5, sum_q);
-        sum_q = fma(float((u >> 24) & 15u), h6, sum_q);
-        sum_q = fma(float((u >> 28) & 15u), h7, sum_q);
+        const vec<bfloat, 8> bv = as_type<vec<bfloat, 8>>(p == 0u ? h_p0[wi] : h_p1[wi]);
+        sum_q = fma(float((u >>  0) & 15u), float(bv[0]), sum_q);
+        sum_q = fma(float((u >>  4) & 15u), float(bv[1]), sum_q);
+        sum_q = fma(float((u >>  8) & 15u), float(bv[2]), sum_q);
+        sum_q = fma(float((u >> 12) & 15u), float(bv[3]), sum_q);
+        sum_q = fma(float((u >> 16) & 15u), float(bv[4]), sum_q);
+        sum_q = fma(float((u >> 20) & 15u), float(bv[5]), sum_q);
+        sum_q = fma(float((u >> 24) & 15u), float(bv[6]), sum_q);
+        sum_q = fma(float((u >> 28) & 15u), float(bv[7]), sum_q);
       }
       acc = fma(sc, sum_q, fma(bi, sum_h, acc));
     }
@@ -522,17 +770,20 @@ _VERIFY_SURV_SRC = r"""
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float best_v = INIT_V[r];
   uint best_id = INIT_ID[r];
+  constexpr uint SB_ROW = D / GS;
   const device uint4* W4 = (const device uint4*)W;
   const size_t cbase = size_t(r) * stride_c;
   for (uint ci = sg; ci < C; ci += NSG) {
     uint row = SURV_IDS[cbase + ci];
     const size_t w_base = size_t(row) * 64;
+    const size_t sb_base = size_t(row) * SB_ROW;
     float acc = 0.0f;
     for (uint p = 0; p < 2; p++) {
       const uint g = p * 32 + lane;
+      const uint sbg = (GS == 64u) ? (g >> 1) : g;
       const uint4 wv = W4[w_base + g];
-      const float sc = float(S[w_base + g]);
-      const float bi = float(B[w_base + g]);
+      const float sc = float(S[sb_base + sbg]);
+      const float bi = float(B[sb_base + sbg]);
       const threadgroup bfloat* hp = sh_h + g * 32;
       uint words[4] = {wv.x, wv.y, wv.z, wv.w};
       float sum_q = 0.0f, sum_h = 0.0f;
@@ -584,46 +835,67 @@ def _get_k(key: tuple, builder):
     return k
 
 
-def _pack_2bit_both(w_q: mx.array, scales: mx.array, biases: mx.array) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+def _pack_2bit_both(w_q: mx.array, scales: mx.array, biases: mx.array, *,
+                    group_size: int = 32, interleave_t: bool = True) -> tuple[mx.array, mx.array, mx.array, mx.array]:
     """Pack into BOTH row-major (for ultra-fast R=1 half4!) and STRIPED tiled NT=32 (for R>=2 mpp::tensor_ops!).
     Striped tiling maps (tile t, col c) -> orig_row (c * nt + t) so the first nt=7,760 tokens
     (all ASCII, digits 0..9, punctuation, common BPE tokens) sit in 7,760 COMPLETELY DISTINCT tiles!
+    When interleave_t=True, w2_t places 2-bit codes in 4-bit nibbles (even words at bits 4*m, odd at 4*m+2)
+    so the GPU kernel decodes each pair in 5 bitwise ops without runtime Morton bit-spreading.
     """
     V = int(w_q.shape[0])
     nt = V // 32
     lut = mx.array([-7.0, -2.0, 2.0, 7.0], dtype=mx.float32)
     shifts = mx.arange(0, 32, 2, dtype=mx.uint32)
-    rm_chunks, a_chunks = [], []
+    shifts8 = mx.arange(0, 32, 4, dtype=mx.uint32)
+    rm_chunks, t_chunks, a_chunks = [], [], []
     for s in range(0, V, 32768):
         e = min(V, s + 32768)
         n = e - s
-        wf = mx.dequantize(w_q[s:e], scales[s:e], biases[s:e], group_size=32, bits=4).astype(mx.float32)
+        wf = mx.dequantize(w_q[s:e], scales[s:e], biases[s:e], group_size=group_size, bits=4).astype(mx.float32)
         sigma = mx.sqrt(mx.mean(wf * wf, axis=-1, keepdims=True)) + 1e-8
         z = wf / sigma
         idx = ((z >= -0.9816).astype(mx.uint32) + (z >= 0.0).astype(mx.uint32) + (z >= 0.9816).astype(mx.uint32))
         q = lut[idx]
         alpha = (mx.sum(q * wf, axis=-1) / (mx.sum(q * q, axis=-1) + 1e-12)).astype(mx.float16)
-        p = mx.sum(idx.reshape(n, 128, 16) << shifts, axis=-1).astype(mx.uint32)
-        mx.eval(p, alpha)
-        rm_chunks.append(p)
+        p_rm = mx.sum(idx.reshape(n, 128, 16) << shifts, axis=-1).astype(mx.uint32)
+        if interleave_t:
+            idx2 = idx.reshape(n, 128, 2, 8)
+            p_t = (mx.sum(idx2[:, :, 0, :] << shifts8, axis=-1)
+                   | mx.sum(idx2[:, :, 1, :] << (shifts8 + 2), axis=-1)).astype(mx.uint32)
+            mx.eval(p_rm, p_t, alpha)
+            t_chunks.append(p_t)
+        else:
+            mx.eval(p_rm, alpha)
+        rm_chunks.append(p_rm)
         a_chunks.append(alpha)
     w2_rm = mx.concatenate(rm_chunks, axis=0)
+    del rm_chunks
+    mx.eval(w2_rm)
+    if interleave_t:
+        w2_src_t = mx.concatenate(t_chunks, axis=0)
+        del t_chunks
+    else:
+        w2_src_t = w2_rm
+    w2_t = mx.contiguous(w2_src_t.reshape(32, nt, 32, 4).transpose(1, 2, 0, 3).reshape(V, 128))
+    del w2_src_t
+    mx.eval(w2_t)
     a2_rm = mx.concatenate(a_chunks, axis=0)
-    # Striped permutation: (c, tile, g, word4) -> (tile, g, c, word4) so tile t has rows c*nt + t
-    w2_t = mx.contiguous(w2_rm.reshape(32, nt, 32, 4).transpose(1, 2, 0, 3).reshape(V, 128))
+    del a_chunks
     a2_t = mx.contiguous(a2_rm.reshape(32, nt).transpose(1, 0).reshape(V))
-    mx.eval(w2_rm, w2_t, a2_rm, a2_t)
+    mx.eval(a2_rm, a2_t)
+    mx.clear_cache()
     return w2_rm, w2_t, a2_rm, a2_t
 
 
-def _pack_3bit_nt32(w_q: mx.array, scales: mx.array, biases: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+def _pack_3bit_nt32(w_q: mx.array, scales: mx.array, biases: mx.array, *, group_size: int = 32) -> tuple[mx.array, mx.array, mx.array]:
     V = int(w_q.shape[0])
     lut = mx.array([-3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5], dtype=mx.float32)
     w_chunks, a_chunks, r_chunks = [], [], []
     for s in range(0, V, 16384):
         e = min(V, s + 16384)
         n = e - s
-        wf = mx.dequantize(w_q[s:e], scales[s:e], biases[s:e], group_size=32, bits=4).astype(mx.float32)
+        wf = mx.dequantize(w_q[s:e], scales[s:e], biases[s:e], group_size=group_size, bits=4).astype(mx.float32)
         sigma = mx.sqrt(mx.mean(wf * wf, axis=-1, keepdims=True)) + 1e-8
         z = wf / (sigma * 0.586)
         idx = mx.clip(mx.floor(z + 4.0), 0, 7).astype(mx.uint32)
@@ -683,19 +955,38 @@ class FastOutputHead:
             mx.eval(self._m1_tiled, self._m1_sbt)
             del w_bf16, wq64, sc64, bi64
         if mode in ("m2_2b_rerank", "m2_2b"):
-            self._w2_rm, self._w2_t, self._a2_rm, self._a2_t = _pack_2bit_both(self.w_q, self.scales, self.biases)
+            self._m2_interleaved = _Q2_LMHEAD_OPT
+            self._w2_rm, self._w2_t, self._a2_rm, self._a2_t = _pack_2bit_both(
+                self.w_q, self.scales, self.biases, group_size=self.gs, interleave_t=self._m2_interleaved)
             mx.eval(self._w2_rm, self._w2_t, self._a2_rm, self._a2_t)
         if mode == "m3_cert_exact":
-            self._w3_t, self._a3, self._r3 = _pack_3bit_nt32(self.w_q, self.scales, self.biases)
+            self._w3_t, self._a3, self._r3 = _pack_3bit_nt32(
+                self.w_q, self.scales, self.biases, group_size=self.gs)
             mx.eval(self._w3_t, self._a3, self._r3)
 
-        # Build & cache kernels
+        # Build & cache kernels + pre-allocated constant dims arrays
+        self._max_k = 64 if self.ids is not None else 96
+        self._r1_ntgs = 80 if self.V <= 81920 else 160
+        self._r1_c = self._r1_ntgs * 8
+        self._nt = self.V // 32
+        self._m1_ntgs = self.V // 64
+        self._reduce_dims = mx.array([self._m1_ntgs], dtype=mx.uint32)
+        self._r1_dims = mx.array([self.V], dtype=mx.uint32)
+        self._ver_dims_r1 = mx.array([self._r1_c, self._max_k], dtype=mx.uint32)
+        self._ver_dims_rm = mx.array([self._nt, self._max_k], dtype=mx.uint32)
+        self._ver_dims_m3 = mx.array([self._nt, 32], dtype=mx.uint32)
+        self._m3_flt_dims = mx.array([self.V, self.MAX_SURV], dtype=mx.uint32)
+        self._m3_surv_dims = mx.array([self.MAX_SURV], dtype=mx.uint32)
+        self._m_arr = {m: mx.array([m], dtype=mx.int32) for m in range(1, 17)}
+        mx.eval(self._reduce_dims, self._r1_dims, self._ver_dims_r1, self._ver_dims_rm,
+                self._ver_dims_m3, self._m3_flt_dims, self._m3_surv_dims, *self._m_arr.values())
+
         self._k_reduce = _get_k(("reduce",), lambda: mx.fast.metal_kernel(
             name="r15_prod_reduce", input_names=["VALS", "IDS", "dims"], output_names=["BEST_V", "BEST_ID"],
             source=_ARGMAX_REDUCE_SRC))
-        self._k_ver4 = _get_k(("ver4_3t",), lambda: mx.fast.metal_kernel(
-            name="r15_prod_ver4_3tier", input_names=["H", "W", "S", "B", "CAND_V", "CAND_I", "dims"],
-            output_names=["OUT_V", "OUT_ID"], source=_FAST_VERIFY4_3TIER_SRC))
+        self._k_ver4 = _get_k(("ver4_3t", self.gs), lambda: mx.fast.metal_kernel(
+            name=f"r15_prod_ver4_3tier_g{self.gs}", input_names=["H", "W", "S", "B", "CAND_V", "CAND_I", "dims"],
+            output_names=["OUT_V", "OUT_ID"], source=f"  constexpr uint GS = {self.gs}u;\n" + _FAST_VERIFY4_3TIER_SRC))
         if self._m1_tiled is not None:
             self._k_m1 = _get_k(("m1_fx", self.V, self.D, self._m1_gs), lambda: mx.fast.metal_kernel(
                 name=f"r15_prod_m1fx_{self.V}_{self._m1_gs}",
@@ -703,15 +994,26 @@ class FastOutputHead:
                 source=f"  constexpr int N = {self.V};\n  constexpr int K = {self.D};\n  constexpr int GS = {self._m1_gs};\n" + _M1_4BIT_ARGMAX_SRC,
                 header=_MPP_HEADER))
         if self._w2_t is not None:
-            self._k_m2 = _get_k(("m2_1sg_fh", self.V, self.D), lambda: mx.fast.metal_kernel(
-                name=f"r15_prod_m2_1sg_fh_{self.V}",
-                input_names=["X", "W2", "ALPHA", "mdims"], output_names=["CAND_V", "CAND_I"],
-                source=f"  constexpr int N = {self.V};\n  constexpr int K = {self.D};\n" + _M2_1SG_SRC,
-                header=_MPP_HEADER))
-            self._k_m2_r1 = _get_k(("m2_r1",), lambda: mx.fast.metal_kernel(
-                name="r15_prod_m2_r1_h4",
-                input_names=["H", "W2", "ALPHA", "dims"], output_names=["CAND_V", "CAND_I"],
-                source=_M2_R1_HALF4_SRC))
+            if self._m2_interleaved:
+                self._k_m2 = _get_k(("m2_4sg_q2", self.V, self.D), lambda: mx.fast.metal_kernel(
+                    name=f"q2_m2_4sg_{self.V}",
+                    input_names=["X", "W2", "ALPHA", "mdims"], output_names=["CAND_V", "CAND_I"],
+                    source=f"  constexpr int N = {self.V};\n  constexpr int K = {self.D};\n" + _M2_4SG_SRC,
+                    header=_MPP_HEADER))
+                self._k_m2_r1 = _get_k(("m2_r1_q2",), lambda: mx.fast.metal_kernel(
+                    name="q2_m2_r1_reg",
+                    input_names=["H", "W2", "ALPHA", "dims"], output_names=["CAND_V", "CAND_I"],
+                    source=_M2_R1_OPT_SRC))
+            else:
+                self._k_m2 = _get_k(("m2_1sg_fh", self.V, self.D), lambda: mx.fast.metal_kernel(
+                    name=f"r15_prod_m2_1sg_fh_{self.V}",
+                    input_names=["X", "W2", "ALPHA", "mdims"], output_names=["CAND_V", "CAND_I"],
+                    source=f"  constexpr int N = {self.V};\n  constexpr int K = {self.D};\n" + _M2_1SG_SRC,
+                    header=_MPP_HEADER))
+                self._k_m2_r1 = _get_k(("m2_r1",), lambda: mx.fast.metal_kernel(
+                    name="r15_prod_m2_r1_h4",
+                    input_names=["H", "W2", "ALPHA", "dims"], output_names=["CAND_V", "CAND_I"],
+                    source=_M2_R1_HALF4_SRC))
         if self._w3_t is not None:
             self._k_m3 = _get_k(("m3_1sg", self.V, self.D), lambda: mx.fast.metal_kernel(
                 name=f"r15_prod_m3_1sg_{self.V}",
@@ -722,10 +1024,10 @@ class FastOutputHead:
                 name="r15_prod_m3_flt",
                 input_names=["YHAT", "RJ", "BEST_V", "H_NORM", "dims"], output_names=["SURV_IDS", "SURV_CNT"],
                 source=_M3_FILTER_SRC))
-            self._k_ver_surv = _get_k(("ver_surv",), lambda: mx.fast.metal_kernel(
-                name="r15_prod_ver_surv",
+            self._k_ver_surv = _get_k(("ver_surv", self.gs), lambda: mx.fast.metal_kernel(
+                name=f"r15_prod_ver_surv_g{self.gs}",
                 input_names=["H", "W", "S", "B", "SURV_IDS", "SURV_CNT", "INIT_V", "INIT_ID", "dims"],
-                output_names=["OUT_ID"], source=_VERIFY_SURV_SRC))
+                output_names=["OUT_ID"], source=f"  constexpr uint GS = {self.gs}u;\n" + _VERIFY_SURV_SRC))
 
         # Pre-warm all custom Metal kernels at load time (M=1 and M=2) so first request has ZERO JIT stall!
         for wm in (1, 2):
@@ -759,40 +1061,41 @@ class FastOutputHead:
             parts = [self.run_m1(x2[i:i + 16]) for i in range(0, M, 16)]
             return mx.concatenate(parts)
         mdims = lane_qmm._mdims(M, 16)
-        ntgs = self.V // 64
+        ntgs = self._m1_ntgs
         ov, oi = self._k_m1(
             inputs=[x2, self._m1_tiled, self._m1_sbt, mdims],
             grid=(ntgs * 64, 1, 1), threadgroup=(64, 1, 1),
             output_shapes=[(M, ntgs), (M, ntgs)], output_dtypes=[mx.float32, mx.uint32])
         _, bid = self._k_reduce(
-            inputs=[ov, oi, mx.array([ntgs], dtype=mx.uint32)],
+            inputs=[ov, oi, self._reduce_dims],
             grid=(M * 256, 1, 1), threadgroup=(256, 1, 1),
             output_shapes=[(M,), (M,)], output_dtypes=[mx.float32, mx.uint32])
         return self._map_ids(bid)
 
     def run_m2(self, h: mx.array) -> mx.array:
-        """Two-stage 2-bit Lloyd-Max -> exact 4-bit g32 top-96 verify (R=1 half4, R>=2 1SG mpp)."""
+        """Two-stage 2-bit Lloyd-Max -> exact 4-bit verify (R=1 reg half4, R>=2 4SG pre-interleaved mpp)."""
         x2 = h.reshape(-1, self.D)
         M = int(x2.shape[0])
         if M > 16:
             return mx.concatenate([self.run_m2(x2[i:i + 16]) for i in range(0, M, 16)])
-        max_k = 64 if self.ids is not None else 96
         if M == 1:
-            ntgs = 80 if self.V <= 81920 else 160
-            C = ntgs * 8
+            ntgs = self._r1_ntgs
+            C = self._r1_c
             cv, ci = self._k_m2_r1(
-                inputs=[x2, self._w2_rm, self._a2_rm, mx.array([self.V], dtype=mx.uint32)],
+                inputs=[x2, self._w2_rm, self._a2_rm, self._r1_dims],
                 grid=(ntgs * 256, 1, 1), threadgroup=(256, 1, 1),
                 output_shapes=[(1, C), (1, C)], output_dtypes=[mx.float32, mx.uint32])
+            vdims = self._ver_dims_r1
         else:
-            nt = self.V // 32
-            C = nt
+            nt = self._nt
             cv, ci = self._k_m2(
-                inputs=[x2, self._w2_t, self._a2_t, mx.array([M], dtype=mx.int32)],
-                grid=(nt * 32, 1, 1), threadgroup=(32, 1, 1),
+                inputs=[x2, self._w2_t, self._a2_t, self._m_arr[M]],
+                grid=(-(-nt // 4) * 128, 1, 1) if self._m2_interleaved else (nt * 32, 1, 1),
+                threadgroup=(128, 1, 1) if self._m2_interleaved else (32, 1, 1),
                 output_shapes=[(M, nt), (M, nt)], output_dtypes=[mx.float32, mx.uint32])
+            vdims = self._ver_dims_rm
         _, bid = self._k_ver4(
-            inputs=[x2, self.w_q, self.scales, self.biases, cv, ci, mx.array([C, max_k], dtype=mx.uint32)],
+            inputs=[x2, self.w_q, self.scales, self.biases, cv, ci, vdims],
             grid=(M * 256, 1, 1), threadgroup=(256, 1, 1),
             output_shapes=[(M,), (M,)], output_dtypes=[mx.float32, mx.uint32])
         return self._map_ids(bid)
@@ -805,27 +1108,27 @@ class FastOutputHead:
         M = int(x2.shape[0])
         if M > 16:
             return self.run_m1(x2), mx.ones((M,), dtype=mx.uint32)
-        nt = self.V // 32
+        nt = self._nt
         hf = x2.astype(mx.float32)
         hsum = mx.sum(hf, axis=-1)
         hnorm = mx.sqrt(mx.sum(hf * hf, axis=-1))
         yhat, cv, ci = self._k_m3(
-            inputs=[x2, hsum, self._w3_t, self._a3, mx.array([M], dtype=mx.int32)],
+            inputs=[x2, hsum, self._w3_t, self._a3, self._m_arr[M]],
             grid=(nt * 32, 1, 1), threadgroup=(32, 1, 1),
             output_shapes=[(M, self.V), (M, nt), (M, nt)],
             output_dtypes=[mx.float16, mx.float32, mx.uint32])
         bv, bid = self._k_ver4(
-            inputs=[x2, self.w_q, self.scales, self.biases, cv, ci, mx.array([nt, 32], dtype=mx.uint32)],
+            inputs=[x2, self.w_q, self.scales, self.biases, cv, ci, self._ver_dims_m3],
             grid=(M * 256, 1, 1), threadgroup=(256, 1, 1),
             output_shapes=[(M,), (M,)], output_dtypes=[mx.float32, mx.uint32])
         sids, scnt = self._k_m3_flt(
-            inputs=[yhat, self._r3, bv, hnorm, mx.array([self.V, self.MAX_SURV], dtype=mx.uint32)],
+            inputs=[yhat, self._r3, bv, hnorm, self._m3_flt_dims],
             grid=(160 * 256, M, 1), threadgroup=(256, 1, 1),
             output_shapes=[(M, self.MAX_SURV), (M,)], output_dtypes=[mx.uint32, mx.uint32],
             init_value=0)
         oid = self._k_ver_surv(
             inputs=[x2, self.w_q, self.scales, self.biases, sids, scnt, bv, bid,
-                    mx.array([self.MAX_SURV], dtype=mx.uint32)],
+                    self._m3_surv_dims],
             grid=(M * 256, 1, 1), threadgroup=(256, 1, 1),
             output_shapes=[(M,)], output_dtypes=[mx.uint32])[0]
         cert_ok = (scnt <= self.MAX_SURV).astype(mx.uint32)
