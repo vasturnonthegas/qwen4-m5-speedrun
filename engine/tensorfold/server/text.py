@@ -186,9 +186,11 @@ class IncrementalText:
         self._read = 0
 
     def extend(self, tokens: list[int]) -> str:
+        if not tokens:
+            return self.text
         self.tokens.extend(int(t) for t in tokens)
         with self.lock:
-            before = self.tokenizer.decode(self.tokens[self._prefix:self._read])
+            before = "" if self._prefix == self._read else self.tokenizer.decode(self.tokens[self._prefix:self._read])
             after = self.tokenizer.decode(self.tokens[self._prefix:])
         if len(after) > len(before) and not after.endswith("\ufffd"):
             self.text += after[len(before):]

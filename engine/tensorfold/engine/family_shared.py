@@ -106,7 +106,7 @@ class SharedRounds:
         read = time.perf_counter()
         out: dict[str, tuple[list[int], int, int]] = {}
         paths, follows, at, drafts_at = [], [], 0, sum(lengths)
-        for plan, n, rp in zip(plans, lengths, rows_parents):
+        for idx, (plan, n, rp) in enumerate(zip(plans, lengths, rows_parents)):
             stream, kind, drafts, forced = plan[0], plan[3], plan[4], plan[5]
             sampled = values[at:at + n]
             if isinstance(drafts, mx.array):
@@ -116,6 +116,14 @@ class SharedRounds:
                 proposed = [int(t) for t in drafts]
             window = [int(stream.pending[-1]), *proposed]
             got, path, cut, follow = self._conclude(stream, kind, forced, sampled, window, rp)
+            probs = getattr(stream, "probabilities", None)
+            if probs is not None and got:
+                from tensorfold.engine.probabilities import capture_mlx
+
+                start_pos = len(stream.prompt_ids) + len(stream.emitted) - len(got)
+                row_offset = offsets[idx]
+                capture_mlx(logits, got, [start_pos + j for j in range(len(got))], probs,
+                            rows=[row_offset + path[j] for j in range(len(got))])
             paths.append(path)
             follows.append(follow)
             out[stream.stream_id] = (got, n, len(path))

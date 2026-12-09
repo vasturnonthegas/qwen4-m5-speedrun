@@ -94,17 +94,24 @@ class PromptFill:
                 if self.disk_blocks is not None and cached in shared_at:
                     self.disk_blocks.touch(job.prompt_ids[:cached])
             filling.left = len(job.prompt_ids) - cached
-            chosen = choose_checkpoints(job.history_len, cached, last_prompt, job.prompt_ids)
+            step = int(getattr(starts, "step", 0) or 0)
+            grid_starts = (
+                list(starts.starts[1:])
+                if getattr(starts, "starts", None) is not None
+                else (list(range(step, len(job.prompt_ids), step)) if step > 0 else [])
+            )
+            chosen = choose_checkpoints(job.history_len, cached, last_prompt, job.prompt_ids, grid_starts)
             checkpoints_at = sorted(at for at in {*(starts.floor(n) for n in chosen), *shared_at}
                                     if cached < at < len(job.prompt_ids))
         proposer = job.proposer
         if proposer is None and job.drafts and self.proposer_factory is not None:
             proposer = self.proposer_factory()
+        eos_ids = (frozenset() if job.ignore_eos else self.eos_ids) | frozenset(job.stop_token_ids)
         stream = LaneStream(
             stream_id=job.job_id,
             prompt_ids=list(job.prompt_ids),
             max_new_tokens=int(job.max_tokens),
-            eos_ids=frozenset() if job.ignore_eos else self.eos_ids,
+            eos_ids=eos_ids,
             stop_check=job.stop_check,
             proposer=proposer if job.drafts else None,
             drafts=bool(job.drafts),
@@ -115,6 +122,7 @@ class PromptFill:
             think_open=bool(job.think_budget),
             call_gate=job.call_gate,
             constraint=job.constraint,
+            probabilities=job.probabilities,
             prompt_data=job.vision,
             retain=job.vision is None,
         )

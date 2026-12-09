@@ -18,6 +18,20 @@ class MTPCache(AttentionCache):
     chaining = False
     side: Any = None
     side_base = 0
+    transient = ("_pooled_buf", "side")
+
+    def materialize(self) -> None:
+        """Trim uncommitted drafted/chained entries so snapshots keep committed context only."""
+        if self.drafted:
+            self.trim(int(self.drafted))
+            self.drafted = 0
+        self.chaining = False
+        self.side = None
+        self.side_base = 0
+
+    def drop_spare(self) -> None:
+        self.materialize()
+        super().drop_spare()
 
     def update(self, keys: mx.array, values: mx.array, index_keys: mx.array) -> tuple[Any, Any, Any]:
         if not self.chaining:
