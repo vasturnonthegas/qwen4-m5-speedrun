@@ -1,7 +1,8 @@
-"""OpenAI-compatible model, health, chat and completion endpoints with streaming, tool calls and reasoning text."""
+"""OpenAI, Anthropic, and Ollama-compatible HTTP server with fast SSE streaming, raw token-IDs, and logprobs."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import os
 import time
@@ -11,17 +12,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from tensorfold.engine import grammar
-from tensorfold.server import responses
+from tensorfold.server import anthropic, metrics, responses
 from tensorfold.server.tools import (active_tool_specs, parse_tool_calls_from_content, stream_tool_call_deltas,
                                      tool_choice_requires_call)
 from tensorfold.server.decisions import DecisionError
 from tensorfold.server.errors import CapacityError, RequestError, error_body
 from tensorfold.server.request_options import parse_numbers, thinking_fields
-from tensorfold.server.probabilities import probability_options
+from tensorfold.server.probabilities import TokenBytes, probability_options
 from tensorfold.server.messages import normalize_messages, validate_modalities
 from tensorfold.server.tool_policy import ToolCallPolicy
 from tensorfold.server.cancellation import RequestCancelled, socket_cancellation
-from tensorfold.server import metrics
 from tensorfold.server.stacks import Rearming
 
 # TENSORFOLD_REQUEST_LOG=path appends every request body (one JSON a line), for exact replays of real traffic
@@ -48,6 +48,18 @@ class Server(ThreadingHTTPServer):
     """One thread a connection; the listen backlog takes a burst of clients connecting at once."""
 
     request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _token_bytes(app: Any) -> TokenBytes:
+    tb = getattr(app, "_probability_decoder", None)
+    if tb is None:
+        lock = getattr(app, "tokenizer_lock", None) or nullcontext()
+        with lock:
+            tb = TokenBytes(app.tokenizer)
+        app._probability_decoder = tb
+    return tb
 
 
 def redact_images(value: Any) -> Any:
@@ -84,6 +96,7 @@ def served_model_ids(served_name: str, aliases: list[str] | None = None) -> list
 def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
     class Handler(Rearming):              # USR1's stack dump armed again after each request
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
 
         def log_message(self, format: str, *args: Any) -> None:
             print(f"[tensorfold] {self.address_string()} {format % args}")
@@ -120,7 +133,17 @@ def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
                 return responses.get(self, app, responses.route(route))
             if route in {"/metrics", "/v1/metrics"}:
                 return metrics.send(self, app)
-            if route in {"", "/health"}:
+            if route in {"/api/tags", "/api/ps"}:
+                self._send_json(
+                    {
+                        "models": [
+                            {"name": model_id, "model": model_id}
+                            for model_id in app.model_ids
+                        ]
+                    }
+                )
+                return
+            if route in {"", "/health", "/v1/health"}:
                 self._send_json(
                     {
                         "status": "ok",
@@ -154,26 +177,31 @@ def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
             if isinstance(prompt, str):
                 return prompt
             if isinstance(prompt, list):
-                if all(isinstance(token_id, int) for token_id in prompt):
-                    with app.tokenizer_lock:
+                if all(type(token_id) is int for token_id in prompt):
+                    lock = getattr(app, "tokenizer_lock", None) or nullcontext()
+                    with lock:
                         return app.tokenizer.decode([int(token_id) for token_id in prompt])
                 return "\n".join(self._legacy_prompt_to_text(item) for item in prompt)
             if prompt is None:
                 return ""
             return str(prompt)
 
+        def _vocab_limit(self) -> int:
+            if hasattr(app, "_vocab_size"):
+                return int(app._vocab_size())
+            lock = getattr(app, "tokenizer_lock", None) or nullcontext()
+            with lock:
+                tokenizer = getattr(app.tokenizer, "_tokenizer", app.tokenizer)
+                try:
+                    return int(len(tokenizer))
+                except TypeError:
+                    return int(getattr(tokenizer, "vocab_size", 0) or 0)
+
         def _legacy_prompt(self, prompt: Any) -> str | list[int]:
             """A completion's prompt as the model reads it: token ids as given, anything else as text."""
 
             if isinstance(prompt, list) and prompt and all(isinstance(t, int) for t in prompt):
-                with app.tokenizer_lock:
-                    tokenizer = app.tokenizer
-                    if not hasattr(type(tokenizer), "__len__"):
-                        tokenizer = getattr(tokenizer, "_tokenizer", tokenizer)
-                    try:
-                        vocab = len(tokenizer)
-                    except TypeError:
-                        vocab = int(tokenizer.vocab_size)
+                vocab = self._vocab_limit()
                 if any(type(t) is not int or not 0 <= t < vocab for t in prompt):
                     raise RequestError(f"prompt token ids must be integers in the valid range 0 to {vocab - 1}")
                 return list(prompt)
@@ -184,6 +212,14 @@ def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             route = self._route()
+            if route in {"/v1/messages", "/messages"}:
+                return anthropic.post_messages(self, app)
+            if route in {"/v1/messages/count_tokens", "/messages/count_tokens"}:
+                return anthropic.post_count_tokens(self, app)
+            if route == "/api/show":
+                return self._post_ollama_show(app)
+            if route == "/api/chat":
+                return self._post_ollama_chat(app)
             if route.endswith("/decisions"):
                 return self._post_decisions(app)
             if responses.route(route) == "":         # a Response: this handler's chat completion, translated
@@ -203,13 +239,29 @@ def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
                     raise RequestError("request body exceeds the 32 MiB limit")
                 body = parse_numbers(json.loads(self.rfile.read(length) or b"{}"))
                 validate_modalities(body)
-                probability_options(body)
+                logprobs_top = probability_options(
+                    body,
+                    supported=bool(getattr(app, "supports_logprobs", False)),
+                    is_completion=is_text_completion,
+                )
+                stream_options = body.get("stream_options")
+                if stream_options is not None and not isinstance(stream_options, dict):
+                    raise RequestError("stream_options must be an object or null")
+                include_usage = True if stream_options is None else stream_options.get("include_usage", True)
+                if type(include_usage) is not bool:
+                    raise RequestError("stream_options.include_usage must be a boolean")
                 named = reply_model(app, body)          # the id the request asked for, as vLLM names it
                 if _REQUEST_LOG and body.get("priority") != "background":   # batch jobs are not client traffic
                     with open(_REQUEST_LOG, "a") as handle:
                         handle.write(json.dumps(redact_images(body)) + "\n")
                 raw_kw: dict[str, Any] = {}
-                if is_chat_completion:
+                if "prompt_token_ids" in body and body["prompt_token_ids"] is not None:
+                    raw_ids = body["prompt_token_ids"]
+                    if not isinstance(raw_ids, list) or not raw_ids or any(type(t) is not int for t in raw_ids):
+                        raise RequestError("prompt_token_ids must be a non-empty list of integers")
+                    messages, tools = [], []
+                    raw_kw["prompt"] = self._legacy_prompt(raw_ids)
+                elif is_chat_completion:
                     messages = normalize_messages(body.get("messages"), allow_images=getattr(app, "vision", None) is not None)
                     tools = active_tool_specs(body.get("tools"), body.get("tool_choice"))
                 elif isinstance(body.get("messages"), list) and body["messages"]:
@@ -221,13 +273,23 @@ def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
                 else:
                     messages = [{"role": "user", "content": self._legacy_prompt_to_text(body.get("prompt", ""))}]
                     tools = []
+                want_token_ids = (
+                    bool(body.get("return_token_ids"))
+                    or isinstance(raw_kw.get("prompt"), list)
+                    or "prompt_token_ids" in body
+                )
                 max_tokens = body.get("max_tokens") or body.get("max_completion_tokens")
                 temperature = float(body.get("temperature") or 0.0)
                 # Preserve raw sampling and scheduling options; an absent temperature differs from temperature zero.
                 sampling_fields = {k: body[k] for k in ("temperature", "top_p", "top_k", "min_p", "seed", "priority",
                                                         "draft", "thinking_budget", "ignore_eos", "stop",
+                                                        "stop_token_ids", "include_stop_str_in_output",
+                                                        "return_token_ids", "cache_prefix_len",
+                                                        "logprobs", "top_logprobs",
                                                         *grammar.FIELDS)
                                    if k in body}
+                if logprobs_top is not None:
+                    sampling_fields["logprobs_top"] = logprobs_top
                 problem = grammar.refusal(body, app)        # compiled before a stream's headers: a bad grammar is a 400
                 if problem:
                     raise RequestError(problem)
@@ -260,9 +322,18 @@ def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
                     "prompt_tokens": reply["prompt_tokens"],
                     "completion_tokens": reply["completion_tokens"],
                     "total_tokens": reply["prompt_tokens"] + reply["completion_tokens"],
-                    "prompt_tokens_details": {"cached_tokens": reply["cached_tokens"]},
+                    "prompt_tokens_details": {"cached_tokens": reply.get("cached_tokens", 0)},
                     "completion_tokens_details": {"reasoning_tokens": reply.get("reasoning_tokens", 0)},
                 }
+
+            def format_logprobs(reply: dict[str, Any]) -> Any:
+                rows = reply.get("logprobs_rows")
+                if rows is None:
+                    return None
+                tb = _token_bytes(app)
+                if is_text_completion:
+                    return tb.format_completion(rows, int(logprobs_top or 0))
+                return tb.format(rows, set(getattr(app, "stop_ids", ())))
 
             def response_extras(reply: dict[str, Any]) -> dict[str, Any]:
                 extras: dict[str, Any] = {
@@ -322,8 +393,10 @@ def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Accel-Buffering", "no")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    self.close_connection = True
 
                     def emit(payload: dict[str, Any]) -> None:
                         self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
@@ -334,11 +407,23 @@ def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
                         *,
                         error: BaseException | None = None,
                         extras: dict[str, Any] | None = None,
+                        reply: dict[str, Any] | None = None,
                     ) -> None:
                         if error is not None:
                             payload = {"error": {"message": str(error), "type": "server_error"}}
                         else:
                             payload = stream_chunk("", finish_reason or "length")
+                            if reply is not None:
+                                ch = payload["choices"][0]
+                                if reply.get("stop_reason") is not None or is_text_completion:
+                                    ch["stop_reason"] = reply.get("stop_reason")
+                                if want_token_ids and "token_ids" in reply:
+                                    ch["token_ids"] = reply["token_ids"]
+                                formatted_lp = format_logprobs(reply)
+                                if formatted_lp is not None:
+                                    ch["logprobs"] = formatted_lp
+                                if want_token_ids and "prompt_token_ids" in reply:
+                                    payload["prompt_token_ids"] = reply["prompt_token_ids"]
                             if extras:
                                 payload.update(extras)
                         emit(payload)
@@ -425,11 +510,10 @@ def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
                             pass
                         return
                     extras = response_extras(reply)
-                    if "prompt_tokens" in reply and "completion_tokens" in reply:
+                    if include_usage and "prompt_tokens" in reply and "completion_tokens" in reply:
                         # Clients that time the stream count tokens from here.
-                        extras["usage"] = usage_from_reply(
-                            {"cached_tokens": 0, **reply})
-                    finish_stream(reply.get("finish_reason") or "length", extras=extras)
+                        extras["usage"] = usage_from_reply(reply)
+                    finish_stream(reply.get("finish_reason") or "length", extras=extras, reply=reply)
                     return
 
                 reply = attach_tool_calls(
@@ -442,25 +526,29 @@ def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
                         **raw_kw,
                     )
                 )
+                formatted_lp = format_logprobs(reply)
                 if is_text_completion:
-                    self._send_json(
-                        {
-                            "id": completion_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": named,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "text": reply["content"],
-                                    "finish_reason": reply["finish_reason"],
-                                    "logprobs": None,
-                                }
-                            ],
-                            "usage": usage_from_reply(reply),
-                            **response_extras(reply),
-                        }
-                    )
+                    choice: dict[str, Any] = {
+                        "index": 0,
+                        "text": reply["content"],
+                        "finish_reason": reply["finish_reason"],
+                        "stop_reason": reply.get("stop_reason"),
+                        "logprobs": formatted_lp,
+                    }
+                    if want_token_ids and "token_ids" in reply:
+                        choice["token_ids"] = reply["token_ids"]
+                    payload = {
+                        "id": completion_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": named,
+                        "choices": [choice],
+                        "usage": usage_from_reply(reply),
+                        **response_extras(reply),
+                    }
+                    if want_token_ids and "prompt_token_ids" in reply:
+                        payload["prompt_token_ids"] = reply["prompt_token_ids"]
+                    self._send_json(payload)
                     return
 
                 message: dict[str, Any] = {
@@ -471,23 +559,29 @@ def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
                     message["reasoning_content"] = reply["reasoning"]
                 if reply.get("tool_calls"):
                     message["tool_calls"] = reply["tool_calls"]
-                self._send_json(
-                    {
-                        "id": completion_id,
-                        "object": "chat.completion",
-                        "created": created,
-                        "model": named,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "message": message,
-                                "finish_reason": reply["finish_reason"],
-                            }
-                        ],
-                        "usage": usage_from_reply(reply),
-                        **response_extras(reply),
-                    }
-                )
+                chat_choice: dict[str, Any] = {
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": reply["finish_reason"],
+                }
+                if reply.get("stop_reason") is not None:
+                    chat_choice["stop_reason"] = reply["stop_reason"]
+                if formatted_lp is not None:
+                    chat_choice["logprobs"] = formatted_lp
+                if want_token_ids and "token_ids" in reply:
+                    chat_choice["token_ids"] = reply["token_ids"]
+                chat_payload = {
+                    "id": completion_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": named,
+                    "choices": [chat_choice],
+                    "usage": usage_from_reply(reply),
+                    **response_extras(reply),
+                }
+                if want_token_ids and "prompt_token_ids" in reply:
+                    chat_payload["prompt_token_ids"] = reply["prompt_token_ids"]
+                self._send_json(chat_payload)
             except (BrokenPipeError, ConnectionResetError, RequestCancelled):
                 pass
             except RequestError as exc:
@@ -500,6 +594,145 @@ def make_handler(app: Any) -> type[BaseHTTPRequestHandler]:
                 except Exception:
                     pass
 
+        def _post_ollama_show(self, app: Any) -> None:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if 0 <= length <= 32 * 1024**2:
+                    self.rfile.read(length)
+            except Exception:
+                pass
+            caps = ["completion", "tools"]
+            if bool(getattr(app, "enable_thinking", False)) or bool(getattr(app, "think_markers", None)):
+                caps.append("thinking")
+            self._send_json({
+                "capabilities": caps,
+                "details": {"family": "qwen4_exp"},
+            })
+
+        def _post_ollama_chat(self, app: Any) -> None:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 <= length <= 32 * 1024**2:
+                    raise RequestError("request body exceeds the 32 MiB limit")
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict):
+                    raise RequestError("request body must be a JSON object")
+                options = body.get("options") or {}
+                if not isinstance(options, dict):
+                    raise RequestError("options must be an object")
+                req_fields: dict[str, Any] = {}
+                for src, dst in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
+                                 ("seed", "seed"), ("stop", "stop"), ("num_predict", "max_tokens")):
+                    if src in options and options[src] is not None:
+                        req_fields[dst] = options[src]
+                if "think" in body and body["think"] is not None:
+                    req_fields["chat_template_kwargs"] = {"enable_thinking": bool(body["think"])}
+                if body.get("format") == "json":
+                    req_fields["response_format"] = {"type": "json_object"}
+                parsed = parse_numbers(req_fields)
+                messages = normalize_messages(body.get("messages"), allow_images=getattr(app, "vision", None) is not None)
+                tools = active_tool_specs(body.get("tools"), None)
+                named = reply_model(app, body)
+                max_tokens = parsed.get("max_tokens") or getattr(app, "default_max_tokens", 4096)
+                temperature = float(parsed.get("temperature") or 0.0)
+                parsed.update(thinking_fields(parsed, getattr(app, "effort_levels", frozenset())))
+                sampling_kw: dict[str, Any] = {"sampling": parsed} if getattr(app, "accepts_sampling", False) else {}
+                if getattr(app, "accepts_cancellation", False):
+                    sampling_kw["cancellation"] = socket_cancellation(self.connection)
+                stream = bool(body.get("stream", False))
+            except RequestError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if not stream:
+                try:
+                    reply = ToolCallPolicy({}).finish(
+                        app.chat(messages, max_tokens=max_tokens, temperature=temperature, tools=tools or None, **sampling_kw),
+                        tools,
+                        parse_tool_calls_from_content,
+                    )
+                except RequestError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                    return
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=500)
+                    return
+                msg: dict[str, Any] = {"role": "assistant", "content": reply.get("content") or ""}
+                if reply.get("reasoning"):
+                    msg["thinking"] = reply["reasoning"]
+                if reply.get("tool_calls"):
+                    msg["tool_calls"] = reply["tool_calls"]
+                rt = reply.get("runtime") or {}
+                total_ns = int((rt.get("seconds") or reply.get("seconds") or 0.0) * 1e9)
+                prefill_ns = int((rt.get("prefill_seconds") or 0.0) * 1e9)
+                eval_ns = max(1, total_ns - prefill_ns)
+                self._send_json({
+                    "model": named,
+                    "message": msg,
+                    "done": True,
+                    "done_reason": "stop" if reply.get("finish_reason") != "length" else "length",
+                    "prompt_eval_count": int(reply.get("prompt_tokens", 0)),
+                    "eval_count": int(reply.get("completion_tokens", 0)),
+                    "total_duration": total_ns,
+                    "prompt_eval_duration": prefill_ns,
+                    "eval_duration": eval_ns,
+                })
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+
+            def emit_ndjson(obj: dict[str, Any]) -> None:
+                self.wfile.write((json.dumps(obj) + "\n").encode("utf-8"))
+                self.wfile.flush()
+
+            def on_ollama_delta(delta: str | dict[str, Any]) -> None:
+                msg_part: dict[str, Any] = {"role": "assistant", "content": ""}
+                if isinstance(delta, str):
+                    msg_part["content"] = delta
+                elif isinstance(delta, dict):
+                    if delta.get("reasoning_content"):
+                        msg_part["thinking"] = delta["reasoning_content"]
+                    if delta.get("content"):
+                        msg_part["content"] = delta["content"]
+                    if delta.get("tool_calls"):
+                        msg_part["tool_calls"] = delta["tool_calls"]
+                emit_ndjson({"model": named, "message": msg_part, "done": False})
+
+            try:
+                reply = ToolCallPolicy({}).finish(
+                    app.chat(messages, max_tokens=max_tokens, temperature=temperature,
+                             tools=tools or None, on_delta=on_ollama_delta, **sampling_kw),
+                    tools,
+                    parse_tool_calls_from_content,
+                )
+                rt = reply.get("runtime") or {}
+                total_ns = int((rt.get("seconds") or reply.get("seconds") or 0.0) * 1e9)
+                prefill_ns = int((rt.get("prefill_seconds") or 0.0) * 1e9)
+                eval_ns = max(1, total_ns - prefill_ns)
+                emit_ndjson({
+                    "model": named,
+                    "message": {"role": "assistant", "content": ""},
+                    "done": True,
+                    "done_reason": "stop" if reply.get("finish_reason") != "length" else "length",
+                    "prompt_eval_count": int(reply.get("prompt_tokens", 0)),
+                    "eval_count": int(reply.get("completion_tokens", 0)),
+                    "total_duration": total_ns,
+                    "prompt_eval_duration": prefill_ns,
+                    "eval_duration": eval_ns,
+                })
+            except (BrokenPipeError, ConnectionResetError, RequestCancelled):
+                return
+            except Exception as exc:
+                emit_ndjson({"error": str(exc), "done": True})
 
         def _post_decisions(self, app: Any) -> None:
             decide = getattr(app, "decisions", None)

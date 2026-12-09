@@ -199,7 +199,16 @@ class FamilyPrefill:
             self._family_score(stream, hidden, cached_tokens)
             return work
         first = self._family_first(stream, work, hidden, cached_tokens, self._fed_rows - 1)
-        self._family_commit_first(stream, int(first.item()) if hasattr(first, "item") else int(first))
+        first_id = int(first.item()) if hasattr(first, "item") else int(first)
+        probs = getattr(stream, "probabilities", None)
+        first_logits = getattr(stream, "_first_logits", None)
+        if probs is not None and first_logits is not None:
+            from tensorfold.engine.probabilities import capture_mlx
+
+            stream._first_logits = None
+            capture_mlx(first_logits, [first_id], [len(stream.prompt_ids)], probs)
+            del first_logits
+        self._family_commit_first(stream, first_id)
         return work
 
     def _family_first(self, stream: Any, work: list[Any], hidden: Any, cached_tokens: int, row: int) -> Any:
@@ -213,12 +222,16 @@ class FamilyPrefill:
         stream.cache_len = prompt_len
         stream.cached_tokens = int(cached_tokens)
         stream.started_at = time.perf_counter()
+        probs = getattr(stream, "probabilities", None)
         fast_exact = getattr(self.model, "head_greedy_exact", None)
-        token = fast_exact(hidden) if (stream.sampling is None and stream.constraint is None and callable(fast_exact)) else None
+        use_fast = stream.sampling is None and stream.constraint is None and probs is None and callable(fast_exact)
+        token = fast_exact(hidden) if use_fast else None
         if token is None:
             logits = self.model.head(hidden)
             if stream.constraint is not None:                # the first token under the reply's grammar
                 logits = stream.constraint.mask(logits)
+            if probs is not None:
+                stream._first_logits = logits
             token = self._draw(logits, stream.sampling, [prompt_len])
         forced = self._forced_next(stream, token)
         if forced is not None:
@@ -229,7 +242,7 @@ class FamilyPrefill:
             # the first drafts settle at the next round, so the first token goes out without the draft forward
             self._next[stream.stream_id] = partial(self.model.settle, work, 1, firsts.reshape(-1)[:1],
                                                    prompt_len + 1, stream.sampling, self._depth(stream))
-        elif self.pipelined and stream.constraint is None:      # a grammar reads each token before the next
+        elif self.pipelined and stream.constraint is None and probs is None:
             self._queue_next(stream, work, token)
         return token
 
