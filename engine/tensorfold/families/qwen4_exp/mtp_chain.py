@@ -103,8 +103,13 @@ class MTPDrafts:
         return gpu_sample(logits, sampling, positions)
 
     def _draft_draw_with_prob(self, mixed: mx.array, sampling: Any, positions: Any) -> tuple[mx.array, mx.array]:
-        """Draw lazy (uint32 drafts [n], uint32 probs_1e6 [n]) using fused single-pass Metal argmax+prob."""
+        """Draw lazy (uint32 drafts [n], uint32 probs_1e6 [n]) using fused Metal 4 argmax+prob when greedy."""
 
+        fast_dh = getattr(self, "_fast_dhead", None)
+        if sampling is None and fast_dh is not None and getattr(fast_dh, "_m1_tiled", None) is not None:
+            res = fast_dh.greedy_stage1_with_prob(mixed.reshape(-1, mixed.shape[-1]))
+            if res is not None:
+                return res
         from tensorfold.families.qwen4_exp.draft_head import sample_with_prob
 
         logits, ids = self._draft_logits(mixed)
@@ -134,7 +139,7 @@ class MTPDrafts:
         return drafts
 
     def speculate(self, cache: list[Any], tokens: mx.array, position: int, sampling: Any, start: int = 0,
-                  last_only: bool = False, with_prob: bool = False) -> Any:
+                  last_only: bool = False, with_prob: bool = False, rows: list[int] | None = None) -> Any:
         """Absorb rows and draw lazy first drafts at position + 2 + i before the read; settle keeps the kept prefix."""
 
         mtp_cache = cache[-1]
@@ -143,15 +148,19 @@ class MTPDrafts:
             mtp_cache.trim(mtp_cache.drafted, self.args.indexer_compress_ratio)
             mtp_cache.drafted = 0
         tokens = tokens.reshape(-1)
-        rows = int(tokens.shape[0])
-        total = int(self._streams.shape[0])
-        start = start + total if start < 0 else start
-        mixed, out = self._mtp_step(tokens, self._streams[start:start + rows], mtp_cache)
-        self._specs[id(mtp_cache)] = (out, rows)
+        n_rows = int(tokens.shape[0])
+        if rows is not None:
+            streams = mx.take(self._streams, mx.array([int(r) for r in rows], dtype=mx.int32), axis=0)
+        else:
+            total = int(self._streams.shape[0])
+            start = start + total if start < 0 else start
+            streams = self._streams[start:start + n_rows]
+        mixed, out = self._mtp_step(tokens, streams, mtp_cache)
+        self._specs[id(mtp_cache)] = (out, n_rows)
         draw_fn = self._draft_draw_with_prob if with_prob else self._draft_draw
         if last_only:                      # the last row's draft only (every row still enters the head's cache)
-            return draw_fn(mixed[:, -1:], sampling, [position + 1 + rows])
-        return draw_fn(mixed, sampling, [position + 2 + r for r in range(rows)])
+            return draw_fn(mixed[:, -1:], sampling, [position + 1 + n_rows])
+        return draw_fn(mixed, sampling, [position + 2 + r for r in range(n_rows)])
 
     def prepare_settle(self, cache: list[Any], firsts: mx.array, position: int, sampling: Any) -> None:
         """Before the read, build (not queue) the first chained step for keeping every row and all but one."""
@@ -163,7 +172,7 @@ class MTPDrafts:
             return
         out, rows = spec
         import os as _os
-        default_min = 2 if (use_conf or self._depth_mode in ("p0_step", "p0_ema")) else 3
+        default_min = 2 if (use_conf or self._depth_mode in ("p0_step", "p0_ema", "r16_adaptive")) else 3
         min_rows = int(_os.environ.get("TF_MTP_PREPARE_MIN", str(default_min)))
         if rows < min_rows:
             return
@@ -267,6 +276,8 @@ class MTPDrafts:
             return head if isinstance(first, mx.array) else [int(first)]
         chain = [head]
         mtp_cache.chaining = True              # the steps' rows go beside the buffers the last step still reads
+        import os as _os
+        batch_chain = _os.environ.get("TF_MTP_BATCH_CHAIN", "1") != "0"
         try:
             for j in range(1, count):
                 if j == 1 and built is not None:   # built before the read: its head cache state, then queue it
@@ -279,7 +290,8 @@ class MTPDrafts:
                     mixed, streams = self._mtp_step(chain[-1], streams, mtp_cache)
                     chain.append(self._draft_draw(mixed, sampling, [position + j]))
                 mtp_cache.drafted += 1
-                mx.async_eval(chain[-1])       # the GPU starts each step while the host builds the next
+                if not batch_chain or j == 1:
+                    mx.async_eval(chain[-1])   # kick step 1 immediately; batch j>=2 into final command buffer
         finally:
             mtp_cache.chaining = False
         drafts = mx.concatenate(chain)
@@ -306,6 +318,8 @@ class MTPDrafts:
             return (head if isinstance(first, mx.array) else [int(first)]), streams
         chain = [head]
         mtp_cache.chaining = True
+        import os as _os
+        batch_chain = _os.environ.get("TF_MTP_BATCH_CHAIN", "1") != "0"
         try:
             for j in range(1, count):
                 if j == 1 and built is not None:
@@ -318,7 +332,8 @@ class MTPDrafts:
                     mixed, streams = self._mtp_step(chain[-1], streams, mtp_cache)
                     chain.append(self._draft_draw(mixed, sampling, [position + j]))
                 mtp_cache.drafted += 1
-                mx.async_eval(chain[-1])
+                if not batch_chain or j == 1:
+                    mx.async_eval(chain[-1])
         finally:
             mtp_cache.chaining = False
         drafts = mx.concatenate(chain)
@@ -335,12 +350,15 @@ class MTPDrafts:
         chain = [mx.array([int(t)], dtype=mx.uint32) for t in prev_drafts]
         start_j = len(prev_drafts)
         mtp_cache.chaining = True
+        import os as _os
+        batch_chain = _os.environ.get("TF_MTP_BATCH_CHAIN", "1") != "0"
         try:
             for j in range(start_j, start_j + extra):
                 mixed, streams = self._mtp_step(chain[-1], streams, mtp_cache)
                 chain.append(self._draft_draw(mixed, sampling, [position + j]))
                 mtp_cache.drafted += 1
-                mx.async_eval(chain[-1])
+                if not batch_chain:
+                    mx.async_eval(chain[-1])
         finally:
             mtp_cache.chaining = False
         drafts = mx.concatenate(chain)
