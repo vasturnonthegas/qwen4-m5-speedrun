@@ -1,0 +1,756 @@
+{
+  "name": "q1_mode_c_turbo",
+  "timestamp": "2026-12-08 19:56:58",
+  "notes": "Q1 M5 Max MacBook Pro Mode C turbo baseline (macOS 26.6.2, top_k=6 alpha=0, 2-bit ALS GPU PLE, R16 v3 MTP)",
+  "summary": {
+    "avg_decode_tps": 250.36,
+    "short_avg_decode_tps": 245.4,
+    "avg_wall_decode_tps": 250.36,
+    "avg_e2e_tps": 199.24,
+    "long_ctx_prompt_tps": 4335.58,
+    "long_ctx_ttft_ms": 936.21,
+    "short_avg_ttft_ms": 66.84,
+    "avg_tokens_per_round": 2.737,
+    "avg_acceptance_rate": 0.5769,
+    "rss_gb": 0.18,
+    "active_metal_gib": 28.644,
+    "active_metal_gb": 30.756,
+    "suite_peak_metal_gib": 28.766,
+    "suite_peak_metal_gb": 30.887,
+    "peak_metal_gib": 28.766,
+    "peak_metal_gb": 30.887,
+    "quality_passed": 15,
+    "quality_total": 16,
+    "ppl": null,
+    "parity_passed": 3,
+    "parity_total": 3,
+    "baseline_char_match_pct": null
+  },
+  "metal_memory": {
+    "post_warmup_startup_peak": {
+      "active_bytes": 30753314920,
+      "cache_bytes": 0,
+      "peak_bytes": 30860809442,
+      "active_gib": 28.641,
+      "active_gb": 30.753,
+      "cache_gib": 0.0,
+      "cache_gb": 0.0,
+      "peak_gib": 28.741,
+      "peak_gb": 30.861
+    },
+    "post_suite": {
+      "active_bytes": 30755915948,
+      "cache_bytes": 0,
+      "peak_bytes": 30887021198,
+      "active_gib": 28.644,
+      "active_gb": 30.756,
+      "cache_gib": 0.0,
+      "cache_gb": 0.0,
+      "peak_gib": 28.766,
+      "peak_gb": 30.887
+    }
+  },
+  "parity": {
+    "skipped": false,
+    "passed": 3,
+    "total": 3,
+    "all_exact": true,
+    "cases": [
+      {
+        "id": "parity_code",
+        "passed": true,
+        "text_equal": true,
+        "sha_equal": true,
+        "spec_sha": "f2bde5cba259",
+        "serial_sha": "f2bde5cba259",
+        "spec_tokens": 96,
+        "serial_tokens": 96,
+        "spec_decode_tps": 219.28,
+        "serial_decode_tps": 94.12
+      },
+      {
+        "id": "parity_math",
+        "passed": true,
+        "text_equal": true,
+        "sha_equal": true,
+        "spec_sha": "4594b91aadc3",
+        "serial_sha": "4594b91aadc3",
+        "spec_tokens": 51,
+        "serial_tokens": 51,
+        "spec_decode_tps": 221.05,
+        "serial_decode_tps": 113.25
+      },
+      {
+        "id": "parity_fact",
+        "passed": true,
+        "text_equal": true,
+        "sha_equal": true,
+        "spec_sha": "8d98a093c672",
+        "serial_sha": "8d98a093c672",
+        "spec_tokens": 70,
+        "serial_tokens": 70,
+        "spec_decode_tps": 213.84,
+        "serial_decode_tps": 107.08
+      }
+    ]
+  },
+  "baseline_agreement": {
+    "available": false
+  },
+  "speed": [
+    {
+      "id": "code_algo",
+      "label": "Python Coding",
+      "decode_tps": 255.04,
+      "wall_decode_tps": 255.04,
+      "server_decode_tps": 0.0,
+      "tf_server_decode_tps": 257.1,
+      "tf_prefill_s": 0.0661,
+      "e2e_tps": 239.75,
+      "prompt_tps": 1079.66,
+      "ttft_ms": 67.61,
+      "prompt_tokens": 73,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "token_sha": "a332effd8d94",
+      "speculative": {
+        "rounds": 91,
+        "drafted": 238,
+        "accepted": 164,
+        "acceptance_rate": 0.6890756302521008,
+        "tokens_per_round": 2.8131868131868134,
+        "proposer": {
+          "proposals": 9,
+          "proposed_tokens": 68,
+          "judged_tokens": 68,
+          "accepted_tokens": 22,
+          "silenced_rounds": 0,
+          "anchor1_rounds": 9,
+          "anchor2_rounds": 0,
+          "anchor2_probes": 0,
+          "direct_rounds": 0,
+          "hybrid_extra_proposed": 59,
+          "hybrid_extra_accepted": 13
+        }
+      },
+      "timings": {},
+      "sample_prefix": "```python\n\"\"\"Thread-safe O(1) LRU cache: doubly linked list + hash map.\"\"\"\n\nimport threading\nfrom typing import Any, Hashable, Optional\n\n\nclass _Node:\n    \"\"\"Doubly linked list node holding a single c",
+      "full_text": "```python\n\"\"\"Thread-safe O(1) LRU cache: doubly linked list + hash map.\"\"\"\n\nimport threading\nfrom typing import Any, Hashable, Optional\n\n\nclass _Node:\n    \"\"\"Doubly linked list node holding a single cache entry.\"\"\"\n    __slots__ = (\"key\", \"value\", \"prev\", \"next\")\n\n    def __init__(self, key: Hashable, value: Any) -> None:\n        self.key = key\n        self.value = value\n        self.prev: Optional[\"_Node\"] = None\n        self.next: Optional[\"_Node\"] = None\n\n\nclass LRUCache:\n    \"\"\"Fixed-capacity LRU cache with O(1) get/put/delete and thread safety.\n\n    Sentinel head/tail nodes eliminate None checks in the list operations.\n    \"\"\"\n\n    def __init__(self, capacity: int) -> None:\n        if capacity <= 0:\n            raise ValueError(\"capacity must be > 0\")\n        self.capacity = capacity\n        self._map: dict[Hashable, _Node] = {}\n        self._lock = threading.RLock()  # reentrant: public methods may call each other\n        # Sentinels"
+    },
+    {
+      "id": "math_reason",
+      "label": "Math Reasoning",
+      "decode_tps": 298.24,
+      "wall_decode_tps": 298.24,
+      "server_decode_tps": 0.0,
+      "tf_server_decode_tps": 300.69,
+      "tf_prefill_s": 0.0642,
+      "e2e_tps": 277.82,
+      "prompt_tps": 1042.63,
+      "ttft_ms": 66.18,
+      "prompt_tokens": 69,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "token_sha": "7c06e377f293",
+      "speculative": {
+        "rounds": 74,
+        "drafted": 288,
+        "accepted": 181,
+        "acceptance_rate": 0.6284722222222222,
+        "tokens_per_round": 3.4594594594594597,
+        "proposer": {
+          "proposals": 21,
+          "proposed_tokens": 178,
+          "judged_tokens": 178,
+          "accepted_tokens": 82,
+          "silenced_rounds": 0,
+          "anchor1_rounds": 21,
+          "anchor2_rounds": 0,
+          "anchor2_probes": 0,
+          "direct_rounds": 0,
+          "hybrid_extra_proposed": 157,
+          "hybrid_extra_accepted": 61
+        }
+      },
+      "timings": {},
+      "sample_prefix": "# Finding all positive integers n such that n² + 12n − 2007 is a perfect square\n\n## Step 1: Set up the equation\n\nWe need to find all positive integers n where:\n\n$$n^2 + 12n - 2007 = k^2$$\n\nfor some no",
+      "full_text": "# Finding all positive integers n such that n² + 12n − 2007 is a perfect square\n\n## Step 1: Set up the equation\n\nWe need to find all positive integers n where:\n\n$$n^2 + 12n - 2007 = k^2$$\n\nfor some non-negative integer k.\n\n## Step 2: Complete the square on the left side\n\n$$n^2 + 12n - 2007 = (n + 6)^2 - 36 - 2007 = (n + 6)^2 - 2043$$\n\nSo we need:\n\n$$(n + 6)^2 - 2043 = k^2$$\n\n## Step 3: Rearrange as a difference of squares\n\n$$(n + 6)^2 - k^2 = 2043$$\n\nFactor the left side:\n\n$$(n + 6 - k)(n + 6 + k) = 2043$$\n\n## Step 4: Factor 2043\n\n$$2043 = 3 \\times 681 = 3 \\"
+    },
+    {
+      "id": "tech_prose",
+      "label": "Technical Prose",
+      "decode_tps": 182.92,
+      "wall_decode_tps": 182.92,
+      "server_decode_tps": 0.0,
+      "tf_server_decode_tps": 184.77,
+      "tf_prefill_s": 0.0652,
+      "e2e_tps": 175.21,
+      "prompt_tps": 1049.0,
+      "ttft_ms": 66.73,
+      "prompt_tokens": 70,
+      "cached_tokens": 0,
+      "completion_tokens": 256,
+      "token_sha": "d0e0c6955822",
+      "speculative": {
+        "rounds": 126,
+        "drafted": 287,
+        "accepted": 129,
+        "acceptance_rate": 0.44947735191637633,
+        "tokens_per_round": 2.0317460317460316,
+        "proposer": {
+          "proposals": 6,
+          "proposed_tokens": 38,
+          "judged_tokens": 38,
+          "accepted_tokens": 6,
+          "silenced_rounds": 0,
+          "anchor1_rounds": 6,
+          "anchor2_rounds": 0,
+          "anchor2_probes": 0,
+          "direct_rounds": 0,
+          "hybrid_extra_proposed": 32,
+          "hybrid_extra_accepted": 1
+        }
+      },
+      "timings": {},
+      "sample_prefix": "# Apple Silicon Unified Memory vs. Discrete GPU VRAM for MoE Inference\n\n## 1. Memory Architecture Fundamentals\n\n**Apple Silicon (M-series):**\n- CPU and GPU share a single physical memory pool via unif",
+      "full_text": "# Apple Silicon Unified Memory vs. Discrete GPU VRAM for MoE Inference\n\n## 1. Memory Architecture Fundamentals\n\n**Apple Silicon (M-series):**\n- CPU and GPU share a single physical memory pool via unified memory architecture (UMA). The memory controller sits on the SoC die, and both compute units access the same DRAM through a coherent interconnect.\n- Memory bandwidth scales with chip tier: M-series base chips offer ~100–120 GB/s, while Ultra chips (M2 Ultra, M4 Ultra) reach ~800 GB/s via stacked memory packages.\n- The GPU (Apple's custom GPU cores) and CPU can both access all memory without explicit copies. There is no PCIe bus bottleneck between host and device — the entire memory subsystem is on-die or on-package.\n- Apple's memory compression and cache coherence protocols (ARM-based) allow the GPU to benefit from CPU-side caching behavior, though GPU workloads typically bypass much of the CPU cache hierarchy.\n\n**Discrete GPU VRAM (NVIDIA/AMD):**\n- Dedicated VRAM (GDDR6/GDDR6X/HBM) connected via a memory bus specific to the GPU. Bandwidth is high (e.g.,"
+    },
+    {
+      "id": "long_ctx_qa",
+      "label": "Long Context (~2.2K)",
+      "decode_tps": 265.22,
+      "wall_decode_tps": 265.22,
+      "server_decode_tps": 0.0,
+      "tf_server_decode_tps": 266.61,
+      "tf_prefill_s": 0.9286,
+      "e2e_tps": 104.16,
+      "prompt_tps": 4335.58,
+      "ttft_ms": 936.21,
+      "prompt_tokens": 4059,
+      "cached_tokens": 0,
+      "completion_tokens": 160,
+      "token_sha": "b6c0771bc1df",
+      "speculative": {
+        "rounds": 48,
+        "drafted": 201,
+        "accepted": 111,
+        "acceptance_rate": 0.5522388059701493,
+        "tokens_per_round": 3.3333333333333335,
+        "proposer": {
+          "proposals": 14,
+          "proposed_tokens": 132,
+          "judged_tokens": 132,
+          "accepted_tokens": 49,
+          "silenced_rounds": 0,
+          "anchor1_rounds": 14,
+          "anchor2_rounds": 0,
+          "anchor2_probes": 0,
+          "direct_rounds": 0,
+          "hybrid_extra_proposed": 118,
+          "hybrid_extra_accepted": 35
+        }
+      },
+      "timings": {},
+      "sample_prefix": "1. **Cluster-B7 pressure ceiling:** 418.7 kPa, sensor ID MK-9042.\n\n2. **Failover spike on East-14:** 73.4 ms, caused by BGP route flapping on ASN 64519 (dated 2025-11-19).\n\n3. **Verification salt for ",
+      "full_text": "1. **Cluster-B7 pressure ceiling:** 418.7 kPa, sensor ID MK-9042.\n\n2. **Failover spike on East-14:** 73.4 ms, caused by BGP route flapping on ASN 64519 (dated 2025-11-19).\n\n3. **Verification salt for firmware v4.8.2:** 'quasar-delta-7741' (SHA-256, rotated every 90 days).\n\n4. **Rack-12A maximum sustained thermal draw:** 14.6 kW under liquid immersion, with a delta-T target of 6.2 °C.\n\nOne note: the document"
+    }
+  ],
+  "quality": {
+    "skipped": false,
+    "passed": 15,
+    "total": 16,
+    "accuracy": 0.9375,
+    "by_category": {
+      "math": "4/4",
+      "code": "3/4",
+      "logic": "4/4",
+      "engram_factual": "4/4"
+    },
+    "tasks": [
+      {
+        "id": "math_01",
+        "category": "math",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 61,
+        "decode_tps": 270.79,
+        "token_sha": "7ab00c750c71",
+        "speculative": {
+          "rounds": 21,
+          "drafted": 71,
+          "accepted": 40,
+          "acceptance_rate": 0.5633802816901409,
+          "tokens_per_round": 2.9047619047619047,
+          "proposer": {
+            "proposals": 4,
+            "proposed_tokens": 36,
+            "judged_tokens": 36,
+            "accepted_tokens": 7,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 4,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 32,
+            "hybrid_extra_accepted": 3
+          }
+        },
+        "output_snippet": "(17 × 23) = 391\n(48 / 6) = 8\n(13²) = 169\n\n391 + 8 − 169 = 230\n\nANSWER: 230"
+      },
+      {
+        "id": "math_02",
+        "category": "math",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 55,
+        "decode_tps": 238.92,
+        "token_sha": "fafb6ca04708",
+        "speculative": {
+          "rounds": 21,
+          "drafted": 55,
+          "accepted": 33,
+          "acceptance_rate": 0.6,
+          "tokens_per_round": 2.619047619047619,
+          "proposer": {
+            "proposals": 2,
+            "proposed_tokens": 16,
+            "judged_tokens": 16,
+            "accepted_tokens": 2,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 2,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 14,
+            "hybrid_extra_accepted": 0
+          }
+        },
+        "output_snippet": "720 = 2⁴ · 3² · 5¹\n\nDivisor count = (4+1)(2+1)(1+1) = 5 · 3 · 2 = 30\n\nANSWER: 30"
+      },
+      {
+        "id": "math_03",
+        "category": "math",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 161,
+        "decode_tps": 274.32,
+        "token_sha": "7a8300c08e6e",
+        "speculative": {
+          "rounds": 53,
+          "drafted": 162,
+          "accepted": 108,
+          "acceptance_rate": 0.6666666666666666,
+          "tokens_per_round": 3.0377358490566038,
+          "proposer": {
+            "proposals": 7,
+            "proposed_tokens": 66,
+            "judged_tokens": 66,
+            "accepted_tokens": 16,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 7,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 59,
+            "hybrid_extra_accepted": 9
+          }
+        },
+        "output_snippet": "Solving the system:\n\nFrom 2x − y = 10, we get y = 2x − 10.\n\nSubstituting into 3x + 5y = 41:\n3x + 5(2x − 10) = 41\n3x + 10x − 50 = 41\n13x = 91 → x = 7\n\nThen y = 2(7) − 10 = 4.\n\nCheck: 3(7) + 5(4) = 21 + 20 = 41 ✓\n\nSo x + y = 7 + 4 = 11.\n\nANSW"
+      },
+      {
+        "id": "math_04",
+        "category": "math",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 244,
+        "decode_tps": 265.72,
+        "token_sha": "52f3cc1e5ce8",
+        "speculative": {
+          "rounds": 81,
+          "drafted": 264,
+          "accepted": 163,
+          "acceptance_rate": 0.6174242424242424,
+          "tokens_per_round": 3.0123456790123457,
+          "proposer": {
+            "proposals": 14,
+            "proposed_tokens": 126,
+            "judged_tokens": 126,
+            "accepted_tokens": 51,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 14,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 112,
+            "hybrid_extra_accepted": 37
+          }
+        },
+        "output_snippet": "## Solution\n\n**Step 1: Find the pattern of powers of 2 mod 7**\n\n- $2^1 \\equiv 2 \\pmod 7$\n- $2^2 \\equiv 4 \\pmod 7$\n- $2^3 \\equiv 8 \\equiv 1 \\pmod 7$\n\nSo the cycle length is 3: $2^3 \\equiv 1 \\pmod 7$, meaning powers of 2 repeat with period 3."
+      },
+      {
+        "id": "code_01",
+        "category": "code",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 146,
+        "decode_tps": 261.67,
+        "token_sha": "a4091ff9b906",
+        "speculative": {
+          "rounds": 49,
+          "drafted": 128,
+          "accepted": 96,
+          "acceptance_rate": 0.75,
+          "tokens_per_round": 2.979591836734694,
+          "proposer": {
+            "proposals": 5,
+            "proposed_tokens": 36,
+            "judged_tokens": 36,
+            "accepted_tokens": 16,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 5,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 31,
+            "hybrid_extra_accepted": 11
+          }
+        },
+        "output_snippet": "```python\ndef merge_intervals(intervals: list[list[int]]) -> list[list[int]]:\n    \"\"\"Merge all overlapping (or touching) intervals and return them sorted.\"\"\"\n    if not intervals:\n        return []\n\n    ordered = sorted(intervals, key=lambd"
+      },
+      {
+        "id": "code_02",
+        "category": "code",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 187,
+        "decode_tps": 234.27,
+        "token_sha": "3db912fb70b8",
+        "speculative": {
+          "rounds": 70,
+          "drafted": 190,
+          "accepted": 116,
+          "acceptance_rate": 0.6105263157894737,
+          "tokens_per_round": 2.6714285714285713,
+          "proposer": {
+            "proposals": 8,
+            "proposed_tokens": 62,
+            "judged_tokens": 62,
+            "accepted_tokens": 20,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 8,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 54,
+            "hybrid_extra_accepted": 12
+          }
+        },
+        "output_snippet": "```python\ndef longest_unique_substring(s: str) -> int:\n    \"\"\"Return the length of the longest substring without repeating characters.\n\n    Uses a sliding window with a dict of last-seen indices: O(n) time, O(min(n, alphabet)) space.\n    \"\""
+      },
+      {
+        "id": "code_03",
+        "category": "code",
+        "passed": false,
+        "detail": "rc=1 err=File \"/var/folders/_j/tj5d5_9n0w326ylfpmjmjplh0000gn/T/tmpl28o0i_4.py\", line 75\n    raise IndexError(f\"k-th smallest does not exist\n                     ^\nSynta",
+        "tokens": 512,
+        "decode_tps": 260.33,
+        "token_sha": "b11562f36933",
+        "speculative": {
+          "rounds": 177,
+          "drafted": 576,
+          "accepted": 334,
+          "acceptance_rate": 0.5798611111111112,
+          "tokens_per_round": 2.8926553672316384,
+          "proposer": {
+            "proposals": 34,
+            "proposed_tokens": 280,
+            "judged_tokens": 280,
+            "accepted_tokens": 98,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 34,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 246,
+            "hybrid_extra_accepted": 65
+          }
+        },
+        "output_snippet": "```python\ndef kth_smallest_bst(values: list[int], k: int) -> int:\n    \"\"\"Build a BST from `values` (duplicates ignored) and return the\n    1-indexed k-th smallest element.\"\"\"\n    if k < 1:\n        raise ValueError(\"k must be >= 1\")\n\n    cla"
+      },
+      {
+        "id": "code_04",
+        "category": "code",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 246,
+        "decode_tps": 245.47,
+        "token_sha": "b10678690ab6",
+        "speculative": {
+          "rounds": 90,
+          "drafted": 254,
+          "accepted": 156,
+          "acceptance_rate": 0.6141732283464567,
+          "tokens_per_round": 2.7333333333333334,
+          "proposer": {
+            "proposals": 12,
+            "proposed_tokens": 92,
+            "judged_tokens": 92,
+            "accepted_tokens": 25,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 12,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 80,
+            "hybrid_extra_accepted": 13
+          }
+        },
+        "output_snippet": "```python\ndef eval_rpn(tokens: list[str]) -> int:\n    \"\"\"Evaluate an RPN expression with +, -, *, / (division truncates toward zero).\"\"\"\n    stack: list[int] = []\n    for token in tokens:\n        if token in (\"+\", \"-\", \"*\", \"/\"):\n          "
+      },
+      {
+        "id": "logic_01",
+        "category": "logic",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 51,
+        "decode_tps": 239.55,
+        "token_sha": "884a942de375",
+        "speculative": {
+          "rounds": 19,
+          "drafted": 64,
+          "accepted": 33,
+          "acceptance_rate": 0.515625,
+          "tokens_per_round": 2.6842105263157894,
+          "proposer": {
+            "proposals": 7,
+            "proposed_tokens": 40,
+            "judged_tokens": 40,
+            "accepted_tokens": 14,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 7,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 33,
+            "hybrid_extra_accepted": 7
+          }
+        },
+        "output_snippet": "**Alice > Bob > Diana > Charlie**\n\nReasoning:\n- Alice > Bob (given)\n- Bob > Diana (given)\n- Diana > Charlie (given)\n\nChaining these gives Alice > Bob > Diana > Charlie."
+      },
+      {
+        "id": "logic_02",
+        "category": "logic",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 151,
+        "decode_tps": 183.27,
+        "token_sha": "657afe71efdf",
+        "speculative": {
+          "rounds": 63,
+          "drafted": 204,
+          "accepted": 87,
+          "acceptance_rate": 0.4264705882352941,
+          "tokens_per_round": 2.3968253968253967,
+          "proposer": {
+            "proposals": 14,
+            "proposed_tokens": 102,
+            "judged_tokens": 102,
+            "accepted_tokens": 20,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 14,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 88,
+            "hybrid_extra_accepted": 8
+          }
+        },
+        "output_snippet": "**Setting up:** Let the ball cost *x* cents. Then the bat costs *x* + 100 cents.\n\n*x* + (*x* + 100) = 110\n2*x* = 10\n*x* = 5\n\n**Check:** Ball = 5¢, Bat = 105¢. Together = 110¢ ✓, and the bat costs exactly $1.00 more ✓.\n\n(The intuitive answer"
+      },
+      {
+        "id": "logic_03",
+        "category": "logic",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 36,
+        "decode_tps": 225.32,
+        "token_sha": "2a468469f155",
+        "speculative": {
+          "rounds": 12,
+          "drafted": 33,
+          "accepted": 24,
+          "acceptance_rate": 0.7272727272727273,
+          "tokens_per_round": 3.0,
+          "proposer": {
+            "proposals": 1,
+            "proposed_tokens": 10,
+            "judged_tokens": 10,
+            "accepted_tokens": 1,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 1,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 9,
+            "hybrid_extra_accepted": 0
+          }
+        },
+        "output_snippet": "{\"language\": \"Python\", \"year\": 1991, \"primes\": [2, 3, 5, 7, 11]}"
+      },
+      {
+        "id": "logic_04",
+        "category": "logic",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 45,
+        "decode_tps": 216.86,
+        "token_sha": "5de5cddcda27",
+        "speculative": {
+          "rounds": 15,
+          "drafted": 62,
+          "accepted": 29,
+          "acceptance_rate": 0.46774193548387094,
+          "tokens_per_round": 3.0,
+          "proposer": {
+            "proposals": 7,
+            "proposed_tokens": 46,
+            "judged_tokens": 46,
+            "accepted_tokens": 15,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 7,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 39,
+            "hybrid_extra_accepted": 10
+          }
+        },
+        "output_snippet": "- **Sensor ID (Cluster-B7 cooling manifold):** MK-9042\n- **ASN (from the 2025-11-19 incident note):** 64519"
+      },
+      {
+        "id": "fact_01",
+        "category": "engram_factual",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 30,
+        "decode_tps": 171.4,
+        "token_sha": "bd574c6e5699",
+        "speculative": {
+          "rounds": 13,
+          "drafted": 35,
+          "accepted": 17,
+          "acceptance_rate": 0.4857142857142857,
+          "tokens_per_round": 2.3076923076923075,
+          "proposer": {
+            "proposals": 1,
+            "proposed_tokens": 10,
+            "judged_tokens": 10,
+            "accepted_tokens": 1,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 1,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 9,
+            "hybrid_extra_accepted": 0
+          }
+        },
+        "output_snippet": "Tungsten has atomic number **74** and its chemical symbol is **W** (from the German/older name *wolfram*)."
+      },
+      {
+        "id": "fact_02",
+        "category": "engram_factual",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 62,
+        "decode_tps": 138.14,
+        "token_sha": "46ee5db68bcd",
+        "speculative": {
+          "rounds": 30,
+          "drafted": 82,
+          "accepted": 33,
+          "acceptance_rate": 0.4024390243902439,
+          "tokens_per_round": 2.066666666666667,
+          "proposer": {
+            "proposals": 5,
+            "proposed_tokens": 30,
+            "judged_tokens": 30,
+            "accepted_tokens": 12,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 5,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 25,
+            "hybrid_extra_accepted": 7
+          }
+        },
+        "output_snippet": "**1648** — The Peace of Westphalia was concluded by two treaties, signed in Osnabrück and Münster (then in Westphalia), on 24 October and 1 May 1648 respectively (Old Style dates), ending the Thirty Years' War."
+      },
+      {
+        "id": "fact_03",
+        "category": "engram_factual",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 77,
+        "decode_tps": 163.36,
+        "token_sha": "903c3d4e2358",
+        "speculative": {
+          "rounds": 30,
+          "drafted": 79,
+          "accepted": 46,
+          "acceptance_rate": 0.5822784810126582,
+          "tokens_per_round": 2.566666666666667,
+          "proposer": {
+            "proposals": 5,
+            "proposed_tokens": 28,
+            "judged_tokens": 28,
+            "accepted_tokens": 4,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 5,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 23,
+            "hybrid_extra_accepted": 1
+          }
+        },
+        "output_snippet": "**Astana** is the capital of Kazakhstan, and the **Ishim River** (a tributary of the Esil) flows through it.\n\nNote: the city was renamed **Nur-Sultan** in 2019 and reverted to **Astana** again in September 2022, so \"current official name\" i"
+      },
+      {
+        "id": "fact_04",
+        "category": "engram_factual",
+        "passed": true,
+        "detail": "ok",
+        "tokens": 128,
+        "decode_tps": 149.18,
+        "token_sha": "533b5aa76456",
+        "speculative": {
+          "rounds": 55,
+          "drafted": 140,
+          "accepted": 73,
+          "acceptance_rate": 0.5214285714285715,
+          "tokens_per_round": 2.327272727272727,
+          "proposer": {
+            "proposals": 8,
+            "proposed_tokens": 44,
+            "judged_tokens": 44,
+            "accepted_tokens": 17,
+            "silenced_rounds": 0,
+            "anchor1_rounds": 8,
+            "anchor2_rounds": 0,
+            "anchor2_probes": 0,
+            "direct_rounds": 0,
+            "hybrid_extra_proposed": 36,
+            "hybrid_extra_accepted": 10
+          }
+        },
+        "output_snippet": "**Andrew Wiles** (with a crucial correction by **Richard Taylor** after a gap was found in the original 1993 proof) proved Fermat's Last Theorem, announced in 1993 and published in *Annals of Mathematics* in 1995.\n\nThe proof established the"
+      }
+    ]
+  },
+  "ppl": {
+    "skipped": true
+  },
+  "load_time_s": 95.6
+}

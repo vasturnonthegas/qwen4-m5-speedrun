@@ -1,0 +1,64 @@
+{
+  "model_dir": "/Users/taj/.cache/huggingface/hub/models--vkhrystych--Qwen4-35B-A3B-M5-Speedrun/snapshots/ba5acde144264957250c071c111432b37c4c3bde",
+  "topk_a0": 7,
+  "effective_top_k": 7,
+  "ppl": 4.9966,
+  "avg_nll": 1.608758,
+  "tokens": 492,
+  "eval_seconds": 10.07,
+  "metal_memory": {
+    "active_bytes": 28500545796,
+    "cache_bytes": 2255828638,
+    "peak_bytes": 28946508149,
+    "active_gib": 26.543,
+    "cache_gib": 2.101,
+    "peak_gib": 26.959,
+    "active_gb": 28.501,
+    "cache_gb": 2.256,
+    "peak_gb": 28.947
+  },
+  "passages": [
+    {
+      "id": 0,
+      "tokens": 54,
+      "ppl": 9.2877
+    },
+    {
+      "id": 1,
+      "tokens": 125,
+      "ppl": 1.2427
+    },
+    {
+      "id": 2,
+      "tokens": 52,
+      "ppl": 3.4296
+    },
+    {
+      "id": 3,
+      "tokens": 39,
+      "ppl": 6.9235
+    },
+    {
+      "id": 4,
+      "tokens": 69,
+      "ppl": 9.1925
+    },
+    {
+      "id": 5,
+      "tokens": 43,
+      "ppl": 13.8336
+    },
+    {
+      "id": 6,
+      "tokens": 74,
+      "ppl": 5.7999
+    },
+    {
+      "id": 7,
+      "tokens": 36,
+      "ppl": 20.2766
+    }
+  ],
+  "top1_agreement_pct": 92.48,
+  "mean_abs_nll_diff": 0.19294
+}

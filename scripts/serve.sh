@@ -48,8 +48,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Pick Python interpreter
-if [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
+if [[ -n "${TF_PYTHON:-}" && -x "${TF_PYTHON}" ]]; then
+  PY="$TF_PYTHON"
+elif [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
   PY="$REPO_ROOT/.venv/bin/python"
+elif [[ -x "/Users/taj/projs/qwen4-m5-speedrun/.venv/bin/python" ]]; then
+  PY="/Users/taj/projs/qwen4-m5-speedrun/.venv/bin/python"
 elif [[ -x "$HOME/.local/share/uv/tools/tensorfold/bin/python" ]]; then
   PY="$HOME/.local/share/uv/tools/tensorfold/bin/python"
 else
