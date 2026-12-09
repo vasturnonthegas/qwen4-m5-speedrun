@@ -53,7 +53,9 @@ class ChatJob:
     done: threading.Event = field(default_factory=threading.Event)
     cancellation: Cancellation = field(default_factory=Cancellation)
     ignore_eos: bool = False
+    stop_token_ids: frozenset[int] = frozenset()
     stop_check: Callable[[list[int]], bool] | None = None
+    probabilities: Any = None
     call_gate: Any = None                   # tool_choice "required": the answer opens a tool call (LaneStream)
     constraint: Any = None                  # response_format's grammar (engine.grammar.Constraint), or None
     vision: Any = None

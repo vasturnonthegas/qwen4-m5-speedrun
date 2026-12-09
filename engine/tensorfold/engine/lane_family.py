@@ -158,7 +158,8 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
         else:
             for stream, cache in live:
                 started = time.perf_counter()
-                if (self.family_mtp and stream.drafts) or not self.pipelined or stream.constraint is not None:
+                if ((self.family_mtp and stream.drafts) or not self.pipelined
+                        or stream.constraint is not None or getattr(stream, "probabilities", None) is not None):
                     got, rows, keep = self._family_round(stream, cache)
                 else:
                     got, rows, keep = self._pipelined_round(stream, cache)
@@ -598,9 +599,12 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
         tree = {} if parents is None else {"parents": rows_parents}
         hidden = model.hidden(inputs.reshape(1, rows), cache, **tree)
         window = self._grammar_window.pop(stream.stream_id, None)
+        probs = getattr(stream, "probabilities", None)
+        logits = None
         cert_ok = None
         fast_stage1 = getattr(model, "head_greedy_stage1", None)
-        fast_res = fast_stage1(hidden) if (stream.sampling is None and window is None and callable(fast_stage1)) else None
+        use_fast = stream.sampling is None and window is None and probs is None and callable(fast_stage1)
+        fast_res = fast_stage1(hidden) if use_fast else None
         if fast_res is not None:
             tokens, cert_ok = fast_res
         else:
@@ -674,6 +678,13 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
         proposed = values[-(rows - 1):] if isinstance(drafts, mx.array) and rows > 1 else [int(t) for t in drafts]
         window = [int(stream.pending[-1]), *proposed]          # the rows' tokens, the pending one first
         got, path, cut, follow = self._conclude(stream, kind, forced, sampled, window, rows_parents)
+        if probs is not None and logits is not None and got:
+            from tensorfold.engine.probabilities import capture_mlx
+
+            start_pos = len(stream.prompt_ids) + len(stream.emitted) - len(got)
+            capture_mlx(logits, got, [start_pos + j for j in range(len(got))], probs,
+                        rows=[path[j] for j in range(len(got))])
+            del logits
         keep = len(path)
         if keep < rows or parents is not None:      # a tree commits in keep_rows, even one kept whole
             model.keep_rows(cache, rows, keep if self._is_prefix(path) else path)

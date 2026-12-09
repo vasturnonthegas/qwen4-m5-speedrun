@@ -139,7 +139,7 @@ def load(model_dir: Path, *, mtp_drafts: int | None = None, ple_on_ssd: bool = F
 
 
 def engine_settings(model: Any) -> dict[str, Any]:
-    """The widest exact window, prompt chunks the memory allows (capped at 4,096 on M5 for SLC locality)."""
+    """The widest exact window, and 2048-token grid prompt chunks matching the sparse indexer budget."""
 
     import os
     from tensorfold.families.qwen3_5 import tensor_units
@@ -149,7 +149,7 @@ def engine_settings(model: Any) -> dict[str, Any]:
     if forced:
         steps = (int(forced),)
     else:
-        steps = (4096, 2048, 1024)
+        steps = (2048, 1024)
     return {"max_rows": width, "max_draft": max(0, width - 1), "prefill_steps": steps}
 
 

@@ -8,8 +8,12 @@ MODEL="vkhrystych/Qwen4-35B-A3B-M5-Speedrun"
 PORT="18080"
 HOST="127.0.0.1"
 CONTEXT="8192"
-ALIAS="qwen4"
+ALIASES=()
 MEM_GB=""
+PREFILL_STEP="2048"
+SPILL_GIB="4.0"
+SNAPSHOT_DIR=""
+THINKING_BUDGET=""
 EXTRA_ARGS=()
 
 usage() {
@@ -22,13 +26,17 @@ Modes:
   --mode lossless     Mode A: 257.8 tok/s avg | 16/16 | 0.00% PPL delta (requires 4-bit PLE checkpoint + R16 v3 MTP)
 
 Options:
-  --model ID_OR_PATH  Hugging Face repo ID or local checkpoint dir (default: vkhrystych/Qwen4-35B-A3B-M5-Speedrun)
-  --host HOST         Bind address (default: 127.0.0.1)
-  --port PORT         HTTP port (default: 18080)
-  --context N         Context length (default: 8192)
-  --alias NAME        OpenAI model alias (default: qwen4)
-  --mem-gb GB         Override TENSORFOLD_MEMORY_LIMIT_GB (default: auto ~78% of unified RAM, e.g. 37.4 on 48 GB Mac)
-  -h, --help          Show this help
+  --model ID_OR_PATH    Hugging Face repo ID or local checkpoint dir (default: vkhrystych/Qwen4-35B-A3B-M5-Speedrun)
+  --host HOST           Bind address (default: 127.0.0.1)
+  --port PORT           HTTP port (default: 18080)
+  --context N           Context length (default: 8192)
+  --alias NAME          OpenAI/Anthropic model alias (repeatable; default: qwen4)
+  --mem-gb GB           Override TENSORFOLD_MEMORY_LIMIT_GB (default: auto ~78% of unified RAM, e.g. 37.4 on 48 GB Mac)
+  --prefill-step N      Prefix cache & prefill grid step in tokens (default: 2048)
+  --spill-gib GB        Persistent session snapshot disk budget in GiB (default: 4.0)
+  --snapshot-dir DIR    Directory for persistent prefix snapshots (default: ~/.cache/tensorfold/prefix-snapshots)
+  --thinking-budget N   Server-side default thinking budget in tokens (0: unset)
+  -h, --help            Show this help
 EOF
 }
 
@@ -39,25 +47,50 @@ while [[ $# -gt 0 ]]; do
     --host) HOST="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --context) CONTEXT="$2"; shift 2 ;;
-    --alias) ALIAS="$2"; shift 2 ;;
+    --alias) ALIASES+=("$2"); shift 2 ;;
     --mem-gb) MEM_GB="$2"; shift 2 ;;
+    --prefill-step) PREFILL_STEP="$2"; shift 2 ;;
+    --spill-gib) SPILL_GIB="$2"; shift 2 ;;
+    --snapshot-dir) SNAPSHOT_DIR="$2"; shift 2 ;;
+    --thinking-budget) THINKING_BUDGET="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     --) shift; EXTRA_ARGS+=("$@"); break ;;
     *) EXTRA_ARGS+=("$1"); shift ;;
   esac
 done
 
-# Pick Python interpreter
-if [[ -n "${QWEN4_PYTHON:-}" && -x "${QWEN4_PYTHON}" ]]; then
-  PY="$QWEN4_PYTHON"
+if [[ ${#ALIASES[@]} -eq 0 ]]; then
+  ALIASES=("qwen4")
+fi
+
+# Pick Python interpreter (worktree-friendly: honor TENSORFOLD_PYTHON / QWEN4_PYTHON, local .venv, or shared git common-dir .venv)
+PY=""
+if [[ -z "${TENSORFOLD_PYTHON:-}" && -n "${QWEN4_PYTHON:-}" ]]; then
+  TENSORFOLD_PYTHON="$QWEN4_PYTHON"
+fi
+if [[ -n "${TENSORFOLD_PYTHON:-}" && -x "${TENSORFOLD_PYTHON}" ]]; then
+  PY="${TENSORFOLD_PYTHON}"
 elif [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
   PY="$REPO_ROOT/.venv/bin/python"
-elif [[ -x "/Users/taj/projs/qwen4-m5-speedrun/.venv/bin/python" ]]; then
-  PY="/Users/taj/projs/qwen4-m5-speedrun/.venv/bin/python"
-elif [[ -x "$HOME/.local/share/uv/tools/tensorfold/bin/python" ]]; then
-  PY="$HOME/.local/share/uv/tools/tensorfold/bin/python"
 else
+  COMMON_GIT_DIR="$(git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+  if [[ -n "$COMMON_GIT_DIR" ]]; then
+    COMMON_ROOT="$(cd "$REPO_ROOT/$COMMON_GIT_DIR/.." 2>/dev/null || cd "$COMMON_GIT_DIR/.." 2>/dev/null || true; pwd)"
+    if [[ -n "$COMMON_ROOT" && -x "$COMMON_ROOT/.venv/bin/python" ]]; then
+      PY="$COMMON_ROOT/.venv/bin/python"
+    fi
+  fi
+fi
+if [[ -z "$PY" && -x "$HOME/.local/share/uv/tools/tensorfold/bin/python" ]]; then
+  PY="$HOME/.local/share/uv/tools/tensorfold/bin/python"
+elif [[ -z "$PY" ]]; then
   PY="$(command -v python3)"
+fi
+
+# Ensure optional C/GCD PLE helper library is compiled inside this worktree if clang is present
+FAST_PLE_DYLIB="$REPO_ROOT/engine/tensorfold/families/qwen4_exp/libfast_ple.dylib"
+if [[ ! -f "$FAST_PLE_DYLIB" && -f "$REPO_ROOT/csrc/fast_ple.c" ]] && command -v clang >/dev/null 2>&1; then
+  clang -O3 -mcpu=native -shared -fPIC -o "$FAST_PLE_DYLIB" "$REPO_ROOT/csrc/fast_ple.c" || true
 fi
 
 # Auto-size memory budget (37.4 GiB on 48 GB Macs, ~78% of RAM on larger Macs)
@@ -97,17 +130,34 @@ case "$MODE" in
     ;;
 esac
 
-echo "==> Launching Qwen4-35B-A3B Super-Stack"
-echo "    Mode:    $LABEL"
-echo "    Model:   $MODEL"
-echo "    URL:     http://${HOST}:${PORT}/v1 (alias: ${ALIAS})"
-echo "    Mem Cap: ${TENSORFOLD_MEMORY_LIMIT_GB} GiB | Context: ${CONTEXT}"
+ALIAS_ARGS=()
+for a in "${ALIASES[@]}"; do
+  ALIAS_ARGS+=(--alias "$a")
+done
 
-exec "$PY" -m tensorfold serve "$MODEL" \
-  --host "$HOST" \
-  --port "$PORT" \
-  --alias "$ALIAS" \
-  --context "$CONTEXT" \
-  --parallel 1 \
-  --no-update-check \
-  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+CMD_ARGS=(
+  --host "$HOST"
+  --port "$PORT"
+  "${ALIAS_ARGS[@]}"
+  --context "$CONTEXT"
+  --parallel 1
+  --prefill-step "$PREFILL_STEP"
+  --spill-gib "$SPILL_GIB"
+  --no-update-check
+)
+if [[ -n "$SNAPSHOT_DIR" ]]; then
+  CMD_ARGS+=(--snapshot-dir "$SNAPSHOT_DIR")
+fi
+if [[ -n "$THINKING_BUDGET" ]]; then
+  CMD_ARGS+=(--thinking-budget "$THINKING_BUDGET")
+fi
+
+echo "==> Launching Qwen4-35B-A3B Super-Stack"
+echo "    Mode:      $LABEL"
+echo "    Model:     $MODEL"
+echo "    OpenAI:    http://${HOST}:${PORT}/v1 (aliases: ${ALIASES[*]})"
+echo "    Anthropic: http://${HOST}:${PORT}/v1/messages"
+echo "    Prefill:   ${PREFILL_STEP}-token grid | Spill: ${SPILL_GIB} GiB"
+echo "    Mem Cap:   ${TENSORFOLD_MEMORY_LIMIT_GB} GiB | Context: ${CONTEXT}"
+
+exec "$PY" -m tensorfold serve "$MODEL" "${CMD_ARGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
