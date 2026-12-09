@@ -48,8 +48,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Pick Python interpreter
-if [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
+if [[ -n "${QWEN4_PYTHON:-}" && -x "${QWEN4_PYTHON}" ]]; then
+  PY="$QWEN4_PYTHON"
+elif [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
   PY="$REPO_ROOT/.venv/bin/python"
+elif [[ -x "/Users/taj/projs/qwen4-m5-speedrun/.venv/bin/python" ]]; then
+  PY="/Users/taj/projs/qwen4-m5-speedrun/.venv/bin/python"
 elif [[ -x "$HOME/.local/share/uv/tools/tensorfold/bin/python" ]]; then
   PY="$HOME/.local/share/uv/tools/tensorfold/bin/python"
 else
@@ -64,25 +68,26 @@ fi
 
 export PYTHONPATH="$REPO_ROOT/engine${PYTHONPATH:+:$PYTHONPATH}"
 export TENSORFOLD_MEMORY_LIMIT_GB="$MEM_GB"
-export TF_FLASH_MTP="${TF_FLASH_MTP:-5}"
-export TF_MTP_DEPTH_MODE="${TF_MTP_DEPTH_MODE:-stock}"
-export TF_MTP_PRIOR="${TF_MTP_PRIOR:-0.86,0.80,0.73,0.70,0.68,0.65,0.60}"
+export TF_FLASH_MTP="${TF_FLASH_MTP:-10}"
+export TF_MTP_DEPTH_MODE="${TF_MTP_DEPTH_MODE:-r16_adaptive}"
+export TF_MTP_PRIOR="${TF_MTP_PRIOR:-0.88,0.81,0.77,0.76,0.74,0.71,0.68,0.65,0.62,0.60,0.58,0.55}"
 export TF_MTP_TOPK="${TF_MTP_TOPK:-8}"
 
 case "$MODE" in
   sweet-spot|mode-b|b)
     export TF_NGRAM_HOST="${TF_NGRAM_HOST:-0}"
-    export TF_WIRE_LIMIT_GB="${TF_WIRE_LIMIT_GB:-22.0}"
+    export TF_WIRE_LIMIT_GB="${TF_WIRE_LIMIT_GB:-32.0}"
     export TF_R14_TOPK_A0="${TF_R14_TOPK_A0:-7}"
     LABEL="Mode B — Sweet-Spot (top_k=7 alpha=0, GPU 2-bit ALS PLE, 16/16, PPL 4.997)"
     ;;
   turbo|mode-c|c)
     export TF_NGRAM_HOST="${TF_NGRAM_HOST:-0}"
-    export TF_WIRE_LIMIT_GB="${TF_WIRE_LIMIT_GB:-22.0}"
+    export TF_WIRE_LIMIT_GB="${TF_WIRE_LIMIT_GB:-32.0}"
     export TF_R14_TOPK_A0="${TF_R14_TOPK_A0:-6}"
     LABEL="Mode C — Max-Speed Turbo (top_k=6 alpha=0, GPU 2-bit ALS PLE, up to 354 tok/s)"
     ;;
   lossless|mode-a|a)
+    export TF_WIRE_LIMIT_GB="${TF_WIRE_LIMIT_GB:-32.0}"
     unset TF_R14_TOPK_A0 || true
     LABEL="Mode A — 100% Lossless (top_k=8, 0 target weight changes)"
     ;;
@@ -105,4 +110,4 @@ exec "$PY" -m tensorfold serve "$MODEL" \
   --context "$CONTEXT" \
   --parallel 1 \
   --no-update-check \
-  "${EXTRA_ARGS[@]}"
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

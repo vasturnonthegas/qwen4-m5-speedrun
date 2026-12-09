@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 
@@ -49,7 +50,7 @@ class DraftDepth:
                 and not getattr(self.model, "draft_prior", None)
                 and not getattr(self, "_custom_prior_set", False)
                 and getattr(self.model, "_depth_mode", "stock") != "p0_ema"):
-            return (0.85, 0.55, 0.35, 0.25, 0.18, 0.12, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10)
+            return (0.88, 0.81, 0.77, 0.76, 0.74, 0.71, 0.68, 0.65, 0.62, 0.60, 0.58, 0.55, 0.52, 0.50, 0.48)
         return self.depth_prior
 
     def _observe_depth(self, stream: Any, proposed: int, accepted: int) -> None:
@@ -82,8 +83,10 @@ class DraftDepth:
         self._r10_spec_overhead_ms = resid if prev is None else prev + 0.2 * (resid - prev)
 
     def _r10_chain_step_ms(self) -> float:
-        # Queued async chain steps overlap partially with dispatch; ~0.65x of sync _time_mtp_step()
-        return self.mtp_step_ms * 0.65 if self.mtp_step_ms > 0.0 else 0.85
+        # Queued batched async chain steps overlap with dispatch (~0.72x of capped sync _time_mtp_step).
+        if self.mtp_step_ms > 0.0:
+            return min(self.mtp_step_ms, 1.10) * 0.72
+        return 0.72
 
     def _est_round_ms(self, rows: int, extra_mtp_steps: int) -> float:
         """Estimated wall ms of a round verifying ``rows`` tokens and chaining ``extra_mtp_steps`` MTP steps."""
@@ -143,20 +146,44 @@ class DraftDepth:
             if first_prob < p0_cut:
                 cost1 = self._round_cost(1) or 9.0
                 return 1, (1.0 + float(first_prob)) / cost1
+        eff_most = most
+        if mode == "r16_adaptive":
+            q2 = rates[0] * (rates[1] if len(rates) > 1 else rates[0])
+            if first_prob is not None:
+                p_g0 = float(os.environ.get("TF_MTP_GEAR0_P", "0.45"))
+                p_g1 = float(os.environ.get("TF_MTP_GEAR1_P", "0.72"))
+                p_g2 = float(os.environ.get("TF_MTP_GEAR2_P", "0.90"))
+                q2_g2 = float(os.environ.get("TF_MTP_GEAR2_Q2", "0.60"))
+                g3_cap = int(os.environ.get("TF_MTP_GEAR3_MAX", "8"))
+                if first_prob < p_g0:
+                    cost1 = self._round_cost(1) or 9.0
+                    return 1, (1.0 + float(first_prob)) / cost1
+                if first_prob < p_g1:
+                    eff_most = min(most, 3)
+                elif first_prob < p_g2 or q2 < q2_g2:
+                    eff_most = min(most, 6)
+                else:
+                    eff_most = min(most, g3_cap)
+            else:
+                eff_most = min(most, 6 if q2 >= 0.60 else 4)
         if not self.family_costs:
-            rate = first_prob if (mode in ("p0_gate", "p0_ema") and first_prob is not None) else rates[0]
-            d = max(1, min(most, 1 if rate < 0.8 else 2 if rate < 0.9 else 3))
+            rate = first_prob if (mode in ("p0_gate", "p0_ema", "r16_adaptive") and first_prob is not None) else rates[0]
+            d = max(1, min(eff_most, 1 if rate < 0.75 else 3 if rate < 0.88 else 5))
             return d, (1.0 + rate) / 11.0
         best, best_rate = 1, -1.0
         expected = run = 1.0
-        for d in range(1, most + 1):
+        for d in range(1, eff_most + 1):
             cost = self._round_cost(d)
             if cost is None:
                 break
-            if d == 1 and mode in ("p0_gate", "p0_ema") and first_prob is not None:
+            if d == 1 and mode in ("p0_gate", "p0_ema", "r16_adaptive") and first_prob is not None:
                 p_d = float(first_prob)
             else:
-                p_d = rates[d - 1] if d - 1 < len(rates) else rates[-1]
+                base_p = rates[d - 1] if d - 1 < len(rates) else rates[-1]
+                if mode == "r16_adaptive" and first_prob is not None and first_prob >= 0.92:
+                    p_d = max(base_p, 0.65 * base_p + 0.35 * min(0.92, float(first_prob)))
+                else:
+                    p_d = base_p
             run *= p_d
             expected += run
             if expected / cost > best_rate:
@@ -166,8 +193,11 @@ class DraftDepth:
         probe_every = int(getattr(self, "_probe_every",
                                   getattr(self, "_r10_probe_every", self.depth_probe_every)))
         chosen = best
-        if chosen < most and probe_every > 0 and state["rounds"] % probe_every == 0:
-            if mode == "p0_ema":
+        if chosen < eff_most and probe_every > 0 and state["rounds"] % probe_every == 0:
+            if mode == "r16_adaptive":
+                if first_prob is None or first_prob >= 0.85:
+                    chosen += 1
+            elif mode == "p0_ema":
                 if first_prob is not None and first_prob >= 0.90:
                     chosen += 1
             elif not (mode == "p0_gate" and first_prob is not None and first_prob < 0.70):

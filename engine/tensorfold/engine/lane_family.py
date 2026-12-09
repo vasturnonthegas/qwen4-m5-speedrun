@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any
+from typing import Any, Sequence
 
 from tensorfold.engine.family_common import _PROFILE, _ROUND_LOG, drop_spares
 from tensorfold.engine.family_depth import DraftDepth, extend_costs
@@ -52,15 +52,18 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
             self.depth_rate = float(os.environ.get("TF_MTP_EMA_RATE", "0.25"))
             self._probe_every = int(os.environ.get("TF_MTP_PROBE_EVERY", "5"))
             self.depth_prior = (0.90, 0.84, 0.78, 0.72, 0.66, 0.60, 0.55, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50)
-        elif _dmode == "p0_ema":
+        elif _dmode in ("p0_ema", "r16_adaptive"):
             self.depth_rate = float(os.environ.get("TF_MTP_EMA_RATE", "0.25"))
             self.cost_rate = float(os.environ.get("TF_MTP_COST_RATE", "0.35"))
             self._probe_every = int(os.environ.get("TF_MTP_PROBE_EVERY", "6"))
-            self._spec_overhead_ms = float(os.environ.get("TF_MTP_SPEC_MS", "1.2"))
-            self._chain_step_ms = float(os.environ.get("TF_MTP_CHAIN_MS", "1.5"))
-            r1 = float(os.environ.get("TF_MTP_PRIOR_R1", "0.55"))
-            r2 = float(os.environ.get("TF_MTP_PRIOR_R2", "0.20"))
-            self.depth_prior = (0.85, r1, r2, 0.05, 0.02, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01)
+            self._spec_overhead_ms = float(os.environ.get("TF_MTP_SPEC_MS", "1.0"))
+            self._chain_step_ms = float(os.environ.get("TF_MTP_CHAIN_MS", "0.65" if _dmode == "r16_adaptive" else "1.5"))
+            if _dmode == "r16_adaptive":
+                self.depth_prior = (0.88, 0.81, 0.77, 0.76, 0.74, 0.71, 0.68, 0.65, 0.62, 0.60, 0.58, 0.55, 0.52, 0.50, 0.48)
+            else:
+                r1 = float(os.environ.get("TF_MTP_PRIOR_R1", "0.55"))
+                r2 = float(os.environ.get("TF_MTP_PRIOR_R2", "0.20"))
+                self.depth_prior = (0.85, r1, r2, 0.05, 0.02, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01)
         _custom_prior = os.environ.get("TF_MTP_PRIOR", "").strip()
         self._custom_prior_set = False
         if _custom_prior:
@@ -102,15 +105,22 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
         self._hybrid_meta: dict[str, dict[str, Any]] = {}
 
     def _hybrid_proposer(self, stream: Any) -> Any:
-        """Return stream's HybridNGramProposer when R10 hybrid drafting is active (preserving ToolCallProposer)."""
+        """Return stream's HybridNGramProposer when R10 hybrid drafting is active (unwrapping ToolCallProposer)."""
         if not self._r10_enabled:
             return None
         prop = stream.proposer
-        if prop is None or hasattr(prop, "structure"):
+        if prop is None:
             return None
-        if hasattr(prop, "plan_anchor1") and getattr(prop, "enabled", True):
+        if hasattr(prop, "structure"):
+            prop = getattr(prop, "fallback", None)
+        if prop is not None and hasattr(prop, "plan_anchor1") and getattr(prop, "enabled", True):
             return prop
         return None
+
+    @staticmethod
+    def _tool_proposer(stream: Any) -> Any:
+        prop = getattr(stream, "proposer", None)
+        return prop if (prop is not None and hasattr(prop, "plan_with_m1")) else None
 
     def _draw(self, logits: Any, sampling: Any, positions: Any) -> Any:
         """Use the same model sampler or GPU sampler for every draw so streams match their own serial runs."""
@@ -262,7 +272,7 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
             _, hdrafts, hmeta = queued
             self._hybrid_meta[stream.stream_id] = hmeta
             if hdrafts:
-                return "hybrid", hdrafts, forced, None
+                return "hybrid", hdrafts, forced, hmeta.get("parents")
         hp = self._hybrid_proposer(stream)
         use_legacy_copy = not (hp is not None and self.family_mtp and stream.drafts)
         if copied is None:
@@ -356,12 +366,31 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
                                                               if accepted == rows - 1 else self.first_copy)
                 elif kind == "hybrid":
                     meta = self._hybrid_meta.pop(stream.stream_id, {})
-                    hp = self._hybrid_proposer(stream)
-                    if hp is not None:
-                        hp.observe_hybrid(meta, rows - 1, accepted)
-                    anchor_len = int(meta.get("anchor_len", 0))
-                    if anchor_len > 0:
-                        self._observe_depth(stream, anchor_len, min(accepted, anchor_len))
+                    if meta.get("structural"):
+                        tp = self._tool_proposer(stream)
+                        if tp is not None:
+                            tp.observe_structural(accepted)
+                        anchor_len = int(meta.get("anchor_len", 0))
+                        if anchor_len > 0:
+                            self._observe_depth(stream, anchor_len, min(accepted, anchor_len))
+                    elif meta.get("mtp_tree"):
+                        hp = self._hybrid_proposer(stream)
+                        anchor_len = int(meta.get("anchor_len", 0))
+                        won_b2 = accepted >= 1 and len(path) >= 2 and path[1] != 1
+                        if won_b2:
+                            if hp is not None:
+                                hp.observe_hybrid({"anchor_len": 1, "bucket": meta.get("bucket", 2)},
+                                                  1 + int(meta.get("b2_len", 0)), accepted)
+                            self._observe_depth(stream, 1, 1)
+                        elif anchor_len > 0:
+                            self._observe_depth(stream, anchor_len, min(accepted, anchor_len))
+                    else:
+                        hp = self._hybrid_proposer(stream)
+                        if hp is not None:
+                            hp.observe_hybrid(meta, rows - 1, accepted)
+                        anchor_len = int(meta.get("anchor_len", 0))
+                        if anchor_len > 0:
+                            self._observe_depth(stream, anchor_len, min(accepted, anchor_len))
                 elif kind == "head":
                     self._observe_depth(stream, max(tree_paths(rows_parents)[0]), accepted)
         cut = stream.think_cut(committed)
@@ -384,6 +413,28 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
         return got, path, cut, committed[:keep]
 
     @staticmethod
+    def _two_branch_info(parents: Sequence[int] | None) -> tuple[int, int, int] | None:
+        """Return (fork_at, L1, L2) for a 2-branch row_parents layout, or None for chains / general trees."""
+
+        if not parents:
+            return None
+        n = len(parents)
+        if n < 3 or parents[0] != -1 or list(parents) == list(range(-1, n - 1)):
+            return None
+        l1 = 1
+        while l1 < n and parents[l1] == l1 - 1:
+            l1 += 1
+        if l1 >= n:
+            return None
+        fork_at = int(parents[l1])
+        if not (0 <= fork_at < l1 - 1):
+            return None
+        for r in range(l1 + 1, n):
+            if parents[r] != r - 1:
+                return None
+        return fork_at, l1, n - l1
+
+    @staticmethod
     def _is_prefix(path: list[int]) -> bool:
         return path == list(range(len(path)))
 
@@ -402,6 +453,96 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
             return 1                   # a copied continuation is ahead: one head draft, in case it is gone
         return depth
 
+    def _plan_next_drafts(self, stream: Any, cache: list[Any], keep: int, m1: int,
+                          first_prob: float | None, next_pos: int) -> int:
+        """Plan next round's drafts (ToolCall / R10 hybrid / 2-branch tree / adaptive MTP) and return extra MTP steps."""
+        import mlx.core as mx
+
+        tp = self._tool_proposer(stream)
+        hp = self._hybrid_proposer(stream)
+        if not stream.finished and not stream.force:
+            room = min(self.family_width - 1, max(0, stream.draft_room - 1))
+            if hp is not None:
+                hp.sync_index(stream.context, prompt_len=len(stream.prompt_ids))
+            if tp is not None and room >= 1:
+                tdraft = tp.plan_with_m1(stream.context, m1, room, hybrid=hp)
+                if tdraft:
+                    self.model.settle(cache, keep, m1, next_pos, stream.sampling, 0)
+                    self._next[stream.stream_id] = ("hybrid", tdraft, {"anchor_len": 1, "structural": True})
+                    return 0
+            if hp is not None and room >= 2:
+                d_mtp, mtp_score = self._depth_and_score(stream, first_prob=first_prob)
+                rates = self._depth_rates(stream)
+                h1 = hp.plan_anchor1(m1, room, rates, mtp_score, self._est_round_ms, first_prob=first_prob)
+                if h1 is not None:
+                    hdrafts, hmeta = h1
+                    self.model.settle(cache, keep, m1, next_pos, stream.sampling, 0)
+                    self._next[stream.stream_id] = ("hybrid", hdrafts, hmeta)
+                    return 0
+                need_a2 = hp.can_anchor2(m1)
+                need_tree = ((not need_a2) and getattr(hp, "mtp_tree_enabled", False)
+                             and d_mtp >= 3 and room >= 6 and hasattr(hp, "wants_mtp_branch")
+                             and hp.wants_mtp_branch(m1, room))
+                if d_mtp >= 2 and room >= 2 and (need_a2 or need_tree) and hasattr(self.model, "settle_prefix"):
+                    drafts2, streams2 = self.model.settle_prefix(cache, keep, m1, next_pos, stream.sampling, 2)
+                    m2 = int(drafts2[1].item()) if isinstance(drafts2, mx.array) else int(drafts2[1])
+                    if need_a2:
+                        h2 = hp.plan_anchor2(m1, m2, room, rates, mtp_score, self._est_round_ms, first_prob=first_prob)
+                        if h2 is not None:
+                            hdrafts2, hmeta2 = h2
+                            self._next[stream.stream_id] = ("hybrid", hdrafts2, hmeta2)
+                            return 1
+                    if (d_mtp >= 3 and room >= 6 and hp.wants_mtp_tree(m1, m2, room)
+                            and hasattr(self.model, "continue_settle")):
+                        d_b1 = min(d_mtp, room - 3)
+                        drafts_b1 = self.model.continue_settle(
+                            cache, [m1, m2], streams2, next_pos, stream.sampling, d_b1 - 2
+                        )
+                        mtp_list = [int(t) for t in (drafts_b1.tolist()
+                                                     if isinstance(drafts_b1, mx.array) else drafts_b1)]
+                        ht = hp.plan_mtp_ngram_tree(m1, mtp_list, rates, room, mtp_score, self._est_round_ms,
+                                                    first_prob=first_prob)
+                        if ht is not None:
+                            hdrafts_t, hmeta_t = ht
+                            d_used = int(hmeta_t.get("anchor_len", d_b1))
+                            self._next[stream.stream_id] = ("hybrid", hdrafts_t, hmeta_t)
+                            return max(0, d_used - 1)
+                        self._next[stream.stream_id] = drafts_b1
+                        return max(0, d_b1 - 1)
+                    if d_mtp > 2 and streams2 is not None and hasattr(self.model, "continue_settle"):
+                        self._next[stream.stream_id] = self.model.continue_settle(
+                            cache, [m1, m2], streams2, next_pos, stream.sampling, d_mtp - 2
+                        )
+                        return d_mtp - 1
+                    self._next[stream.stream_id] = [m1, m2]
+                    return 1
+                if getattr(self.model, "use_draft_probs", False):
+                    self._next[stream.stream_id] = self.model.settle(
+                        cache, keep, m1, next_pos, stream.sampling, d_mtp, first_prob=first_prob
+                    )
+                else:
+                    self._next[stream.stream_id] = self.model.settle(
+                        cache, keep, m1, next_pos, stream.sampling, d_mtp
+                    )
+                return max(0, d_mtp - 1)
+        d_mtp = self._head_depth(stream, first_prob=first_prob)
+        if getattr(self.model, "use_draft_probs", False):
+            self._next[stream.stream_id] = self.model.settle(
+                cache, keep, m1, next_pos, stream.sampling, d_mtp, first_prob=first_prob
+            )
+        else:
+            self._next[stream.stream_id] = self.model.settle(
+                cache, keep, m1, next_pos, stream.sampling, d_mtp
+            )
+        return max(0, d_mtp - 1)
+
+    def _settle_first_round(self, stream: Any, cache: list[Any], firsts: Any, first_probs: Any) -> Any:
+        """Resolve Round 1 drafts after prefill using ToolCall / R10 hybrid / adaptive MTP."""
+        m1 = int(firsts.reshape(-1)[0].item())
+        fp = (int(first_probs.reshape(-1)[0].item()) * 1e-6) if first_probs is not None else None
+        self._plan_next_drafts(stream, cache, 1, m1, fp, stream.cache_len + 1)
+        return self._next.pop(stream.stream_id)
+
     def _draft_late(self, stream: Any, cache: list[Any], position: int, follow: list[int], rows: list[int],
                     budget: int | None = None) -> None:
         """Read kept forward rows with their following tokens and queue the next round's drafts."""
@@ -409,10 +550,23 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
         import mlx.core as mx
 
         model = self.model
-        depth = self._head_depth(stream, budget)
         where = ({"start": rows[0]} if rows == list(range(rows[0], rows[0] + len(rows))) else {"rows": list(rows)})
+        use_probs = (budget is None and self._alone and bool(getattr(model, "use_draft_probs", False))
+                     and not stream.finished and not stream.force)
+        if use_probs:
+            head_toks, head_probs = model.speculate(cache, mx.array(follow, dtype=mx.uint32), position,
+                                                    stream.sampling, **where, last_only=True, with_prob=True)
+            m1 = int(head_toks.reshape(-1)[-1].item())
+            fp = int(head_probs.reshape(-1)[-1].item()) * 1e-6
+            self._plan_next_drafts(stream, cache, len(follow), m1, fp, stream.cache_len + 1)
+            return
         heads = model.speculate(cache, mx.array(follow, dtype=mx.uint32), position, stream.sampling, **where,
                                 last_only=True)
+        if budget is None and self._alone and not stream.finished and not stream.force:
+            m1 = int(heads.reshape(-1)[-1].item())
+            self._plan_next_drafts(stream, cache, len(follow), m1, None, stream.cache_len + 1)
+            return
+        depth = self._head_depth(stream, budget)
         self._next[stream.stream_id] = model.settle(cache, len(follow), heads[-1], stream.cache_len + 1,
                                                     stream.sampling, depth)
 
@@ -455,20 +609,22 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
             if window is not None:                               # each row masked along its own path
                 logits = stream.constraint.mask(logits, window)
             tokens = self._draw(logits, stream.sampling, [position + 1 + d for d in depths])
+        tree_info = None if parents is None else self._two_branch_info(rows_parents)
         speculate = (self.family_mtp and stream.drafts and kind != "forced" and self.speculate_early
-                     and parents is None)
+                     and (parents is None or tree_info is not None))
+        spec_rows = tree_info[1] if tree_info is not None else rows
         use_probs = speculate and bool(getattr(model, "use_draft_probs", False))
         parts = [tokens]
         if cert_ok is not None:
             parts.append(cert_ok.astype(tokens.dtype))
         if speculate:
-            # the head's first draft for every row, queued behind the verify before anything is read
+            # the head's first draft for every Branch-1 row, queued behind the verify before anything is read
             if use_probs:
-                firsts, first_probs = model.speculate(cache, tokens, position, stream.sampling, with_prob=True)
+                firsts, first_probs = model.speculate(cache, tokens[:spec_rows], position, stream.sampling, with_prob=True)
                 parts.append(firsts.astype(tokens.dtype))
                 parts.append(first_probs.astype(tokens.dtype))
             else:
-                firsts = model.speculate(cache, tokens, position, stream.sampling)
+                firsts = model.speculate(cache, tokens[:spec_rows], position, stream.sampling)
                 parts.append(firsts.astype(tokens.dtype))
         if isinstance(drafts, mx.array):
             parts.append(drafts.astype(tokens.dtype))
@@ -511,10 +667,10 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
                     model.unspeculate(cache)
                     speculate = False
                     use_probs = False
-        firsts = values[off:off + rows] if speculate else []
+        firsts = values[off:off + spec_rows] if speculate else []
         if speculate:
-            off += rows
-        first_probs_vals = values[off:off + rows] if use_probs else []
+            off += spec_rows
+        first_probs_vals = values[off:off + spec_rows] if use_probs else []
         proposed = values[-(rows - 1):] if isinstance(drafts, mx.array) and rows > 1 else [int(t) for t in drafts]
         window = [int(stream.pending[-1]), *proposed]          # the rows' tokens, the pending one first
         got, path, cut, follow = self._conclude(stream, kind, forced, sampled, window, rows_parents)
@@ -523,62 +679,12 @@ class FamilyRounds(FamilyPrefill, SharedRounds, DraftDepth):
             model.keep_rows(cache, rows, keep if self._is_prefix(path) else path)
         if self.family_mtp and stream.drafts:
             extra_mtp_paid = 0
-            if speculate and cut is None:
+            if speculate and cut is None and self._is_prefix(path):
                 m1 = firsts[path[-1]]
                 fp = (first_probs_vals[path[-1]] * 1e-6) if use_probs else None
-                if hp is not None and not stream.finished and not stream.force:
-                    hp.sync_index(stream.context, prompt_len=len(stream.prompt_ids))
-                    d_mtp, mtp_score = self._depth_and_score(stream, first_prob=fp)
-                    rates = self._depth_rates(stream)
-                    room = min(self.family_width - 1, max(0, stream.draft_room - 1))
-                    h1 = hp.plan_anchor1(m1, room, rates, mtp_score, self._est_round_ms)
-                    if h1 is not None:
-                        hdrafts, hmeta = h1
-                        model.settle(cache, keep, m1, stream.cache_len + 1, stream.sampling, 0)
-                        self._next[stream.stream_id] = ("hybrid", hdrafts, hmeta)
-                        extra_mtp_paid = 0
-                    elif (d_mtp >= 2 and room >= 2 and hp.can_anchor2(m1)
-                          and hasattr(model, "settle_prefix")):
-                        drafts2, streams2 = model.settle_prefix(
-                            cache, keep, m1, stream.cache_len + 1, stream.sampling, 2
-                        )
-                        m2 = int(drafts2[1].item()) if isinstance(drafts2, mx.array) else int(drafts2[1])
-                        h2 = hp.plan_anchor2(m1, m2, room, rates, mtp_score, self._est_round_ms)
-                        if h2 is not None:
-                            hdrafts2, hmeta2 = h2
-                            self._next[stream.stream_id] = ("hybrid", hdrafts2, hmeta2)
-                            extra_mtp_paid = 1
-                        elif d_mtp > 2 and streams2 is not None and hasattr(model, "continue_settle"):
-                            self._next[stream.stream_id] = model.continue_settle(
-                                cache, [m1, m2], streams2, stream.cache_len + 1, stream.sampling, d_mtp - 2
-                            )
-                            extra_mtp_paid = d_mtp - 1
-                        else:
-                            self._next[stream.stream_id] = [m1, m2]
-                            extra_mtp_paid = 1
-                    else:
-                        if use_probs:
-                            self._next[stream.stream_id] = model.settle(
-                                cache, keep, m1, stream.cache_len + 1, stream.sampling, d_mtp, first_prob=fp
-                            )
-                        else:
-                            self._next[stream.stream_id] = model.settle(
-                                cache, keep, m1, stream.cache_len + 1, stream.sampling, d_mtp
-                            )
-                        extra_mtp_paid = max(0, d_mtp - 1)
-                else:
-                    d_mtp = self._head_depth(stream, first_prob=fp)
-                    if use_probs:
-                        self._next[stream.stream_id] = model.settle(
-                            cache, keep, m1, stream.cache_len + 1, stream.sampling, d_mtp, first_prob=fp
-                        )
-                    else:
-                        self._next[stream.stream_id] = model.settle(
-                            cache, keep, m1, stream.cache_len + 1, stream.sampling, d_mtp
-                        )
-                    extra_mtp_paid = max(0, d_mtp - 1)
+                extra_mtp_paid = self._plan_next_drafts(stream, cache, keep, m1, fp, stream.cache_len + 1)
             else:
-                # late speculation, a forced round, or the budget replaced the kept row's next token
+                # late speculation, a forced round, a non-prefix tree winner, or a budget cut
                 if speculate:
                     model.unspeculate(cache)
                 self._draft_late(stream, cache, position, follow, path)

@@ -144,11 +144,14 @@ class DeltaQ4Linear(nn.Module):
 
 class TrainableHyperConnection(nn.Module):
     def __init__(self, weights: dict[str, mx.array], prefix: str, cfg, *, combine: bool = True,
-                 mode: str = "full", norm_trainable: bool = True, use_ste: bool = True, lora_rank: int = 64) -> None:
+                 mode: str = "full", norm_trainable: bool = True, use_ste: bool = True, lora_rank: int = 64,
+                 qspecs: dict[str, tuple[int, int]] | None = None) -> None:
         super().__init__()
         self.streams = cfg.hc_count
         self.dims = cfg.hidden_size
         self.combine = combine
+        gs_d, b_d = (qspecs or {}).get(f"{prefix}.input_mix_weight_down", (cfg.group_size, cfg.bits))
+        gs_u, b_u = (qspecs or {}).get(f"{prefix}.input_mix_weight_up", (cfg.group_size, cfg.bits))
         self.hc_norm = DeltaCenteredRMSNorm(
             weights[f"{prefix}.hc_norm.weight"], cfg.rms_norm_eps, group=cfg.hidden_size, trainable=norm_trainable
         )
@@ -156,20 +159,21 @@ class TrainableHyperConnection(nn.Module):
             weights[f"{prefix}.input_mix_weight_down.weight"],
             weights[f"{prefix}.input_mix_weight_down.scales"],
             weights[f"{prefix}.input_mix_weight_down.biases"],
-            mode=mode, use_ste=use_ste, lora_rank=lora_rank,
+            group_size=gs_d, bits=b_d, mode=mode, use_ste=use_ste, lora_rank=lora_rank,
         )
         self.input_mix_weight_up = DeltaQ4Linear(
             weights[f"{prefix}.input_mix_weight_up.weight"],
             weights[f"{prefix}.input_mix_weight_up.scales"],
             weights[f"{prefix}.input_mix_weight_up.biases"],
-            mode=mode, use_ste=use_ste, lora_rank=lora_rank,
+            group_size=gs_u, bits=b_u, mode=mode, use_ste=use_ste, lora_rank=lora_rank,
         )
         if combine:
+            gs_b, b_b = (qspecs or {}).get(f"{prefix}.block_inject_weight", (cfg.group_size, cfg.bits))
             self.block_inject_weight = DeltaQ4Linear(
                 weights[f"{prefix}.block_inject_weight.weight"],
                 weights[f"{prefix}.block_inject_weight.scales"],
                 weights[f"{prefix}.block_inject_weight.biases"],
-                mode=mode, use_ste=use_ste, lora_rank=min(lora_rank, 4),
+                group_size=gs_b, bits=b_b, mode=mode, use_ste=use_ste, lora_rank=min(lora_rank, 4),
             )
 
     def __call__(self, h: mx.array):
@@ -188,7 +192,8 @@ class TrainableSparseAttention(nn.Module):
     """Exact MTP SparseAttention supporting both Pass-1 causal SDPA and Pass-k exact shifted-chain attention."""
 
     def __init__(self, weights: dict[str, mx.array], prefix: str, cfg, *,
-                 attn_mode: str = "full", norm_trainable: bool = True, use_ste: bool = True, lora_rank: int = 64) -> None:
+                 attn_mode: str = "full", norm_trainable: bool = True, use_ste: bool = True, lora_rank: int = 64,
+                 qspecs: dict[str, tuple[int, int]] | None = None) -> None:
         super().__init__()
         self.heads = cfg.num_attention_heads      # 16
         self.kv_heads = cfg.num_key_value_heads   # 2
@@ -198,21 +203,25 @@ class TrainableSparseAttention(nn.Module):
         self.base = cfg.rope_theta
         self.gqa_rep = self.heads // self.kv_heads  # 8
 
+        gs_q, b_q = (qspecs or {}).get(f"{prefix}.q_proj", (cfg.group_size, cfg.bits))
+        gs_k, b_k = (qspecs or {}).get(f"{prefix}.k_proj", (cfg.group_size, cfg.bits))
+        gs_v, b_v = (qspecs or {}).get(f"{prefix}.v_proj", (cfg.group_size, cfg.bits))
+        gs_o, b_o = (qspecs or {}).get(f"{prefix}.o_proj", (cfg.group_size, cfg.bits))
         self.q_proj = DeltaQ4Linear(
             weights[f"{prefix}.q_proj.weight"], weights[f"{prefix}.q_proj.scales"], weights[f"{prefix}.q_proj.biases"],
-            mode=attn_mode, use_ste=use_ste, lora_rank=lora_rank,
+            group_size=gs_q, bits=b_q, mode=attn_mode, use_ste=use_ste, lora_rank=lora_rank,
         )
         self.k_proj = DeltaQ4Linear(
             weights[f"{prefix}.k_proj.weight"], weights[f"{prefix}.k_proj.scales"], weights[f"{prefix}.k_proj.biases"],
-            mode=attn_mode, use_ste=use_ste, lora_rank=min(lora_rank, 64),
+            group_size=gs_k, bits=b_k, mode=attn_mode, use_ste=use_ste, lora_rank=min(lora_rank, 64),
         )
         self.v_proj = DeltaQ4Linear(
             weights[f"{prefix}.v_proj.weight"], weights[f"{prefix}.v_proj.scales"], weights[f"{prefix}.v_proj.biases"],
-            mode=attn_mode, use_ste=use_ste, lora_rank=min(lora_rank, 64),
+            group_size=gs_v, bits=b_v, mode=attn_mode, use_ste=use_ste, lora_rank=min(lora_rank, 64),
         )
         self.o_proj = DeltaQ4Linear(
             weights[f"{prefix}.o_proj.weight"], weights[f"{prefix}.o_proj.scales"], weights[f"{prefix}.o_proj.biases"],
-            mode=attn_mode, use_ste=use_ste, lora_rank=lora_rank,
+            group_size=gs_o, bits=b_o, mode=attn_mode, use_ste=use_ste, lora_rank=lora_rank,
         )
         self.q_norm = DeltaCenteredRMSNorm(weights[f"{prefix}.q_norm.weight"], cfg.rms_norm_eps, trainable=norm_trainable)
         self.k_norm = DeltaCenteredRMSNorm(weights[f"{prefix}.k_norm.weight"], cfg.rms_norm_eps, trainable=norm_trainable)
@@ -299,34 +308,39 @@ class TrainableSparseMoE(nn.Module):
     """MTP SparseMoE with frozen 4-bit 256-expert SwitchGLU and trainable shared_expert + gates."""
 
     def __init__(self, weights: dict[str, mx.array], prefix: str, cfg, *,
-                 shared_mode: str = "full", gate_trainable: bool = True, use_ste: bool = True, lora_rank: int = 64) -> None:
+                 shared_mode: str = "full", gate_trainable: bool = True, use_ste: bool = True, lora_rank: int = 64,
+                 qspecs: dict[str, tuple[int, int]] | None = None) -> None:
         super().__init__()
         self.top_k = cfg.num_experts_per_tok
         self.gate = DeltaBF16Linear(weights[f"{prefix}.gate.weight"], trainable=gate_trainable)
         self.shared_expert_gate = DeltaBF16Linear(weights[f"{prefix}.shared_expert_gate.weight"], trainable=gate_trainable)
 
+        gs_g, b_g = (qspecs or {}).get(f"{prefix}.shared_expert.gate_proj", (cfg.group_size, cfg.bits))
+        gs_u, b_u = (qspecs or {}).get(f"{prefix}.shared_expert.up_proj", (cfg.group_size, cfg.bits))
+        gs_d, b_d = (qspecs or {}).get(f"{prefix}.shared_expert.down_proj", (cfg.group_size, cfg.bits))
         self.shared_gate_proj = DeltaQ4Linear(
             weights[f"{prefix}.shared_expert.gate_proj.weight"],
             weights[f"{prefix}.shared_expert.gate_proj.scales"],
             weights[f"{prefix}.shared_expert.gate_proj.biases"],
-            mode=shared_mode, use_ste=use_ste, lora_rank=lora_rank,
+            group_size=gs_g, bits=b_g, mode=shared_mode, use_ste=use_ste, lora_rank=lora_rank,
         )
         self.shared_up_proj = DeltaQ4Linear(
             weights[f"{prefix}.shared_expert.up_proj.weight"],
             weights[f"{prefix}.shared_expert.up_proj.scales"],
             weights[f"{prefix}.shared_expert.up_proj.biases"],
-            mode=shared_mode, use_ste=use_ste, lora_rank=lora_rank,
+            group_size=gs_u, bits=b_u, mode=shared_mode, use_ste=use_ste, lora_rank=lora_rank,
         )
         self.shared_down_proj = DeltaQ4Linear(
             weights[f"{prefix}.shared_expert.down_proj.weight"],
             weights[f"{prefix}.shared_expert.down_proj.scales"],
             weights[f"{prefix}.shared_expert.down_proj.biases"],
-            mode=shared_mode, use_ste=use_ste, lora_rank=lora_rank,
+            group_size=gs_d, bits=b_d, mode=shared_mode, use_ste=use_ste, lora_rank=lora_rank,
         )
 
-        # Frozen 4-bit SwitchGLU (kept outside trainable parameter tree!)
+        # Frozen quantized SwitchGLU (kept outside trainable parameter tree!)
+        gs_sw, b_sw = (qspecs or {}).get(f"{prefix}.switch_mlp.gate_proj", (cfg.group_size, cfg.bits))
         sglu = SwitchGLU(cfg.hidden_size, cfg.moe_intermediate_size, cfg.num_experts)
-        nn.quantize(sglu, group_size=cfg.group_size, bits=cfg.bits)
+        nn.quantize(sglu, group_size=gs_sw, bits=b_sw)
         sglu_weights = [
             (k[len(f"{prefix}.switch_mlp."):], v)
             for k, v in weights.items()
@@ -351,8 +365,202 @@ def _write_back(h: mx.array, branch: mx.array, inject: mx.array) -> mx.array:
     return h + (branch[..., None, :] * inject[..., None]).reshape(h.shape)
 
 
+def _checkpoint_key_map(ckpt_dir: Path) -> tuple[dict[str, str], dict[str, Any] | None]:
+    """Return (tensor_key -> filename, index_json_or_None) without loading multi-GB weight tensors."""
+
+    idx_path = ckpt_dir / "model.safetensors.index.json"
+    if idx_path.is_file():
+        idx = json.loads(idx_path.read_text())
+        return dict(idx.get("weight_map") or {}), idx
+    from tensorfold.families.qwen4_exp.host_table import read_header
+
+    key_map: dict[str, str] = {}
+    for sf in sorted(ckpt_dir.glob("*.safetensors")):
+        for key in read_header(sf):
+            key_map[key] = sf.name
+    return key_map, None
+
+
+def _load_tensors(ckpt_dir: Path, key_map: dict[str, str], keys: set[str]) -> dict[str, mx.array]:
+    shards = sorted({key_map[k] for k in keys if k in key_map})
+    out: dict[str, mx.array] = {}
+    for fname in shards:
+        loaded = mx.load(str(ckpt_dir / fname), stream=mx.cpu)
+        for k in keys:
+            if k in loaded:
+                out[k] = loaded[k]
+    if out:
+        mx.eval(list(out.values()))
+    return out
+
+
+def _detect_norm_around_one(ckpt_dir: Path, key_map: dict[str, str]) -> bool:
+    from tensorfold.families.qwen4_exp.model import norms_stored_around_one
+
+    anchors = sorted(
+        k for k in key_map
+        if k.endswith(".attn_hyper_connection.hc_norm.weight") and ".mtp." not in k and not k.startswith("mtp.")
+    )[:16]
+    if not anchors:
+        return False
+    loaded = _load_tensors(ckpt_dir, key_map, set(anchors))
+    stripped = {
+        (k[len("language_model."):] if k.startswith("language_model.") else k): v
+        for k, v in loaded.items()
+    }
+    return bool(norms_stored_around_one(stripped))
+
+
+def _infer_qspec(w: mx.array, s: mx.array, cfg_gs: int, cfg_bits: int) -> tuple[int, int]:
+    """Infer (group_size, bits) directly from packed weight & scale shapes when feasible."""
+
+    groups = int(s.shape[-1])
+    wcols = int(w.shape[-1])
+    if groups > 0 and wcols > 0:
+        for bits in (4, 8, 2, 3, 5, 6):
+            in_dim = (wcols * 32) // bits
+            if in_dim % groups == 0 and (in_dim // groups) in (32, 64, 128):
+                return in_dim // groups, bits
+    return int(cfg_gs), int(cfg_bits)
+
+
+def _find_donor_mtp(model_dir: Path, explicit: Path | None = None) -> Path:
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(Path(explicit))
+    env_donor = os.environ.get("QWEN4_DONOR_MTP_DIR")
+    if env_donor:
+        candidates.append(Path(env_donor))
+    cache_hub = Path.home() / ".cache" / "huggingface" / "hub"
+    for pat in (
+        "models--vkhrystych--Qwen4-35B-A3B-M5-Speedrun/snapshots/*",
+        "models--Vontra--Qwen3.8-Flash-Next-*/snapshots/*",
+        "models--*Qwen4*/snapshots/*",
+    ):
+        candidates.extend(sorted(cache_hub.glob(pat)))
+    candidates.append(ROOT / "weights" / "qwen4-35b-a3b-mlx-4bit")
+    for cand in candidates:
+        if not cand.is_dir() or cand.resolve() == model_dir.resolve():
+            continue
+        kmap, _ = _checkpoint_key_map(cand)
+        if any(k.startswith("language_model.mtp.") or k.startswith("mtp.") for k in kmap):
+            return cand
+    raise FileNotFoundError(
+        f"No mtp.* weights in {model_dir} and no donor MTP checkpoint found; pass --donor-mtp <dir>."
+    )
+
+
+def resolve_checkpoint_mtp_tensors(
+    model_dir: Path | str,
+    donor_mtp_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Resolve embed_tokens, lm_head, mtp.* tensors, shard map, prefix & norm convention for any Qwen4 MLX dir."""
+
+    model_dir = Path(model_dir)
+    config = json.loads((model_dir / "config.json").read_text())
+    from tensorfold.families.qwen4_exp.model_layers import Config
+
+    cfg = Config.from_dict(config)
+    key_map, idx_json = _checkpoint_key_map(model_dir)
+
+    if "language_model.model.embed_tokens.weight" in key_map:
+        emb_pref = "language_model.model.embed_tokens"
+    elif "model.embed_tokens.weight" in key_map:
+        emb_pref = "model.embed_tokens"
+    else:
+        raise KeyError(f"Could not find embed_tokens in {model_dir}")
+
+    if "language_model.lm_head.weight" in key_map:
+        head_pref = "language_model.lm_head"
+    elif "lm_head.weight" in key_map:
+        head_pref = "lm_head"
+    elif config.get("tie_word_embeddings"):
+        head_pref = emb_pref
+    else:
+        raise KeyError(f"Could not find lm_head in {model_dir}")
+
+    wanted_base = {
+        f"{emb_pref}.{s}" for s in ("weight", "scales", "biases") if f"{emb_pref}.{s}" in key_map
+    } | {
+        f"{head_pref}.{s}" for s in ("weight", "scales", "biases") if f"{head_pref}.{s}" in key_map
+    }
+    base_tensors = _load_tensors(model_dir, key_map, wanted_base)
+    norm_around_one = _detect_norm_around_one(model_dir, key_map)
+
+    own_mtp_keys = [k for k in key_map if k.startswith("language_model.mtp.") or k.startswith("mtp.")]
+    if own_mtp_keys:
+        mtp_source_dir = model_dir
+        src_map = key_map
+        mtp_src_prefix = "language_model.mtp." if any(k.startswith("language_model.mtp.") for k in own_mtp_keys) else "mtp."
+        mtp_export_prefix = mtp_src_prefix
+        mtp_src_keys = own_mtp_keys
+        mtp_shards = sorted({key_map[k] for k in own_mtp_keys})
+        from_donor = False
+        donor_norm_around_one = norm_around_one
+    else:
+        from_donor = True
+        donor_path = _find_donor_mtp(model_dir, Path(donor_mtp_dir) if donor_mtp_dir else None)
+        mtp_source_dir = donor_path
+        src_map, _ = _checkpoint_key_map(donor_path)
+        mtp_src_keys = [k for k in src_map if k.startswith("language_model.mtp.") or k.startswith("mtp.")]
+        mtp_src_prefix = "language_model.mtp." if any(k.startswith("language_model.mtp.") for k in mtp_src_keys) else "mtp."
+        mtp_export_prefix = "language_model.mtp." if emb_pref.startswith("language_model.") else "mtp."
+        mtp_shards = []
+        donor_norm_around_one = _detect_norm_around_one(donor_path, src_map)
+
+    raw_mtp = _load_tensors(mtp_source_dir, src_map, set(mtp_src_keys))
+    mtp_weights: dict[str, mx.array] = {}
+    mtp_dtypes: dict[str, mx.Dtype] = {}
+    qspecs: dict[str, tuple[int, int]] = {}
+    for k, v in raw_mtp.items():
+        short = k[len(mtp_src_prefix):]
+        mtp_dtypes[short] = v.dtype
+        if donor_norm_around_one and (
+            short.endswith(".hc_norm.weight")
+            or short in ("pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight",
+                         "layers.0.self_attn.q_norm.weight", "layers.0.self_attn.k_norm.weight",
+                         "layers.0.self_attn.indexer.q_layernorm.weight", "layers.0.self_attn.indexer.k_layernorm.weight")
+        ):
+            mtp_weights[short] = v.astype(mx.float32) - 1.0
+        else:
+            mtp_weights[short] = v
+
+    for short in list(mtp_weights):
+        if short.endswith(".scales"):
+            stem = short[:-len(".scales")]
+            w_arr = mtp_weights.get(f"{stem}.weight")
+            if w_arr is not None:
+                qspecs[stem] = _infer_qspec(w_arr, mtp_weights[short], cfg.group_size, cfg.bits)
+
+    emb_dict = {s: base_tensors[f"{emb_pref}.{s}"] for s in ("weight", "scales", "biases") if f"{emb_pref}.{s}" in base_tensors}
+    head_dict = {s: base_tensors[f"{head_pref}.{s}"] for s in ("weight", "scales", "biases") if f"{head_pref}.{s}" in base_tensors}
+    emb_qspec = _infer_qspec(emb_dict["weight"], emb_dict["scales"], cfg.group_size, cfg.bits) if "scales" in emb_dict else None
+    head_qspec = _infer_qspec(head_dict["weight"], head_dict["scales"], cfg.group_size, cfg.bits) if "scales" in head_dict else None
+
+    return {
+        "model_dir": model_dir,
+        "config": config,
+        "cfg": cfg,
+        "key_map": key_map,
+        "index_json": idx_json,
+        "emb": emb_dict,
+        "lm_head": head_dict,
+        "emb_qspec": emb_qspec,
+        "head_qspec": head_qspec,
+        "mtp": mtp_weights,
+        "mtp_dtypes": mtp_dtypes,
+        "qspecs": qspecs,
+        "mtp_src_prefix": mtp_src_prefix,
+        "mtp_export_prefix": mtp_export_prefix,
+        "mtp_shards": mtp_shards,
+        "from_donor": from_donor,
+        "donor_dir": mtp_source_dir if from_donor else None,
+        "norm_around_one": norm_around_one,
+    }
+
+
 class TrainableFlashMTP(nn.Module):
-    """Full trainable FlashMTP loaded directly from shard 9 (only ~1.1 GB RAM!)."""
+    """Full trainable FlashMTP supporting arbitrary Qwen4 shard layouts, prefixes, norms, and stripped donor fallback."""
 
     def __init__(
         self,
@@ -366,41 +574,44 @@ class TrainableFlashMTP(nn.Module):
         norm_trainable: bool = True,
         lora_rank: int = 64,
         use_ste: bool = True,
+        donor_mtp_dir: Path | None = None,
     ) -> None:
         super().__init__()
-        from tensorfold.families.qwen4_exp.model_layers import Config
         from tensorfold.families.qwen4_exp.draft_head import cut_head, draft_ids
 
+        resolved = resolve_checkpoint_mtp_tensors(model_dir, donor_mtp_dir=donor_mtp_dir)
+        cfg = resolved["cfg"]
         self.model_dir = Path(model_dir)
-        config = json.loads((self.model_dir / "config.json").read_text())
-        cfg = Config.from_dict(config)
         self.cfg = cfg
         self.streams = cfg.hc_count
         self.dims = cfg.hidden_size
+        self.__dict__["_resolved"] = resolved
 
-        # Load ONLY shard 9!
-        shard9_path = self.model_dir / "model-00009-of-00017.safetensors"
-        w9 = mx.load(str(shard9_path), stream=mx.cpu)
-        mx.eval(list(w9.values()))
+        emb_qs = resolved["emb_qspec"]
+        if emb_qs is not None:
+            emb = nn.QuantizedEmbedding(cfg.vocab_size, cfg.hidden_size, group_size=emb_qs[0], bits=emb_qs[1])
+            emb.load_weights([(k, v) for k, v in resolved["emb"].items()], strict=True)
+        else:
+            emb = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+            emb.load_weights([("weight", resolved["emb"]["weight"])], strict=True)
 
-        # Frozen embed_tokens and lm_head/draft_head (kept outside parameter tree!)
-        emb = nn.QuantizedEmbedding(cfg.vocab_size, cfg.hidden_size, group_size=cfg.group_size, bits=cfg.bits)
-        emb.load_weights([
-            ("weight", w9["language_model.model.embed_tokens.weight"]),
-            ("scales", w9["language_model.model.embed_tokens.scales"]),
-            ("biases", w9["language_model.model.embed_tokens.biases"]),
-        ], strict=True)
-
-        lm_head = nn.QuantizedLinear(cfg.hidden_size, cfg.vocab_size, bias=False, group_size=cfg.group_size, bits=cfg.bits)
-        lm_head.load_weights([
-            ("weight", w9["language_model.lm_head.weight"]),
-            ("scales", w9["language_model.lm_head.scales"]),
-            ("biases", w9["language_model.lm_head.biases"]),
-        ], strict=True)
+        head_qs = resolved["head_qspec"]
+        if head_qs is not None:
+            lm_head = nn.QuantizedLinear(cfg.hidden_size, cfg.vocab_size, bias=False,
+                                         group_size=head_qs[0], bits=head_qs[1])
+            lm_head.load_weights([(k, v) for k, v in resolved["lm_head"].items()], strict=True)
+        else:
+            lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+            lm_head.load_weights([("weight", resolved["lm_head"]["weight"])], strict=True)
         mx.eval(emb.parameters(), lm_head.parameters())
 
         d_ids = draft_ids()
-        d_head = cut_head(lm_head, d_ids)
+        if isinstance(lm_head, nn.QuantizedLinear):
+            d_head = cut_head(lm_head, d_ids)
+        else:
+            d_head = nn.Linear(cfg.hidden_size, len(d_ids), bias=False)
+            d_head.weight = lm_head.weight[mx.array(d_ids.astype(np.int32))]
+            mx.eval(d_head.parameters())
         tok_to_draft = np.full(cfg.vocab_size, -1, dtype=np.int32)
         tok_to_draft[d_ids.astype(np.int64)] = np.arange(len(d_ids), dtype=np.int32)
 
@@ -411,41 +622,44 @@ class TrainableFlashMTP(nn.Module):
         self.__dict__["_draft_ids_mx"] = mx.array(d_ids.astype(np.int32))
         self.__dict__["_tok_to_draft_np"] = tok_to_draft
 
-        # Build MTP trainable modules
-        P = "language_model.mtp"
+        mw = resolved["mtp"]
+        qspecs = resolved["qspecs"]
+        gs_fe, b_fe = qspecs.get("fc_embedding", (cfg.group_size, cfg.bits))
+        gs_fh, b_fh = qspecs.get("fc_hidden", (cfg.group_size, cfg.bits))
+
         self.pre_fc_norm_embedding = DeltaCenteredRMSNorm(
-            w9[f"{P}.pre_fc_norm_embedding.weight"], cfg.rms_norm_eps, trainable=norm_trainable
+            mw["pre_fc_norm_embedding.weight"], cfg.rms_norm_eps, trainable=norm_trainable
         )
         self.pre_fc_norm_hidden = DeltaCenteredRMSNorm(
-            w9[f"{P}.pre_fc_norm_hidden.weight"], cfg.rms_norm_eps, trainable=norm_trainable
+            mw["pre_fc_norm_hidden.weight"], cfg.rms_norm_eps, trainable=norm_trainable
         )
         self.fc_embedding = DeltaQ4Linear(
-            w9[f"{P}.fc_embedding.weight"], w9[f"{P}.fc_embedding.scales"], w9[f"{P}.fc_embedding.biases"],
-            mode=fc_mode, use_ste=use_ste, lora_rank=lora_rank,
+            mw["fc_embedding.weight"], mw["fc_embedding.scales"], mw["fc_embedding.biases"],
+            group_size=gs_fe, bits=b_fe, mode=fc_mode, use_ste=use_ste, lora_rank=lora_rank,
         )
         self.fc_hidden = DeltaQ4Linear(
-            w9[f"{P}.fc_hidden.weight"], w9[f"{P}.fc_hidden.scales"], w9[f"{P}.fc_hidden.biases"],
-            mode=fc_mode, use_ste=use_ste, lora_rank=lora_rank,
+            mw["fc_hidden.weight"], mw["fc_hidden.scales"], mw["fc_hidden.biases"],
+            group_size=gs_fh, bits=b_fh, mode=fc_mode, use_ste=use_ste, lora_rank=lora_rank,
         )
         self.attn_hc = TrainableHyperConnection(
-            w9, f"{P}.layers.0.attn_hyper_connection", cfg, combine=True,
-            mode=hc_mode, norm_trainable=norm_trainable, use_ste=use_ste, lora_rank=lora_rank,
+            mw, "layers.0.attn_hyper_connection", cfg, combine=True,
+            mode=hc_mode, norm_trainable=norm_trainable, use_ste=use_ste, lora_rank=lora_rank, qspecs=qspecs,
         )
         self.self_attn = TrainableSparseAttention(
-            w9, f"{P}.layers.0.self_attn", cfg,
-            attn_mode=attn_mode, norm_trainable=norm_trainable, use_ste=use_ste, lora_rank=lora_rank,
+            mw, "layers.0.self_attn", cfg,
+            attn_mode=attn_mode, norm_trainable=norm_trainable, use_ste=use_ste, lora_rank=lora_rank, qspecs=qspecs,
         )
         self.mlp_hc = TrainableHyperConnection(
-            w9, f"{P}.layers.0.mlp_hyper_connection", cfg, combine=True,
-            mode=hc_mode, norm_trainable=norm_trainable, use_ste=use_ste, lora_rank=lora_rank,
+            mw, "layers.0.mlp_hyper_connection", cfg, combine=True,
+            mode=hc_mode, norm_trainable=norm_trainable, use_ste=use_ste, lora_rank=lora_rank, qspecs=qspecs,
         )
         self.mlp = TrainableSparseMoE(
-            w9, f"{P}.layers.0.mlp", cfg,
-            shared_mode=shared_mode, gate_trainable=gate_trainable, use_ste=use_ste, lora_rank=lora_rank,
+            mw, "layers.0.mlp", cfg,
+            shared_mode=shared_mode, gate_trainable=gate_trainable, use_ste=use_ste, lora_rank=lora_rank, qspecs=qspecs,
         )
         self.out_mixer = TrainableHyperConnection(
-            w9, f"{P}.hyper_connection_mixer", cfg, combine=False,
-            mode=hc_mode, norm_trainable=norm_trainable, use_ste=use_ste, lora_rank=lora_rank,
+            mw, "hyper_connection_mixer", cfg, combine=False,
+            mode=hc_mode, norm_trainable=norm_trainable, use_ste=use_ste, lora_rank=lora_rank, qspecs=qspecs,
         )
         mx.eval(self.parameters())
 
@@ -546,21 +760,29 @@ class TrainableFlashMTP(nn.Module):
         return self._draft_head(mixed)
 
     def collect_export_weights(self) -> dict[str, mx.array]:
-        """Return dict of all updated language_model.mtp.* tensors ready to overwrite shard 9."""
-        P = "language_model.mtp"
+        """Return dict of updated mtp.* tensors matching checkpoint prefix, norm convention, and dtypes."""
+        res = self._resolved
+        prefix = res["mtp_export_prefix"].rstrip(".")
+        norm_plus_one = 1.0 if res["norm_around_one"] else 0.0
+        dtypes = res["mtp_dtypes"]
         out: dict[str, mx.array] = {}
 
         def put_norm(key: str, mod: DeltaCenteredRMSNorm):
-            out[f"{P}.{key}.weight"] = mod.effective_weight().astype(mx.float32)
+            short = f"{key}.weight"
+            w = mod.effective_weight().astype(mx.float32)
+            if norm_plus_one:
+                w = w + 1.0
+            out[f"{prefix}.{short}"] = w.astype(dtypes.get(short, mx.float32))
 
         def put_bf16(key: str, mod: DeltaBF16Linear):
-            out[f"{P}.{key}.weight"] = mod.effective_weight().astype(mx.bfloat16)
+            short = f"{key}.weight"
+            out[f"{prefix}.{short}"] = mod.effective_weight().astype(dtypes.get(short, mx.bfloat16))
 
         def put_q4(key: str, mod: DeltaQ4Linear):
             wq, s, b = mod.export_quantized()
-            out[f"{P}.{key}.weight"] = wq
-            out[f"{P}.{key}.scales"] = s
-            out[f"{P}.{key}.biases"] = b
+            out[f"{prefix}.{key}.weight"] = wq
+            out[f"{prefix}.{key}.scales"] = s
+            out[f"{prefix}.{key}.biases"] = b
 
         def put_hc(key: str, mod: TrainableHyperConnection):
             put_norm(f"{key}.hc_norm", mod.hc_norm)
@@ -591,30 +813,74 @@ class TrainableFlashMTP(nn.Module):
         return out
 
     def export_checkpoint(self, out_dir: Path) -> Path:
-        """Create lightweight checkpoint dir: symlinks all unchanged files/shards, rewrites ONLY shard 9 (~1.1 GB)."""
+        """Export lightweight checkpoint: symlinks all non-MTP shards/files, writes ONLY mtp.* shard(s)."""
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
+        res = self._resolved
+        updated = self.collect_export_weights()
+        from_donor = bool(res["from_donor"])
+        rewrite_shards = set(res["mtp_shards"])
+
+        skip_names = set(rewrite_shards)
+        if from_donor:
+            skip_names.add("model.safetensors.index.json")
+
         for src in sorted(self.model_dir.iterdir()):
             dst = out_dir / src.name
-            if src.name == "model-00009-of-00017.safetensors":
-                continue
             if dst.exists() or dst.is_symlink():
                 dst.unlink()
+            if src.name in skip_names:
+                continue
             os.symlink(src, dst)
 
-        # Load original shard 9, overwrite ONLY updated mtp.* tensors, save new shard 9
-        w9 = mx.load(str(self.model_dir / "model-00009-of-00017.safetensors"), stream=mx.cpu)
-        updated = self.collect_export_weights()
+        if from_donor:
+            prefix = res["mtp_export_prefix"].rstrip(".")
+            norm_plus_one = 1.0 if res["norm_around_one"] else 0.0
+            full_mtp: dict[str, mx.array] = {}
+            for short, v in res["mtp"].items():
+                key = f"{prefix}.{short}"
+                if key in updated:
+                    full_mtp[key] = updated[key]
+                else:
+                    val = v
+                    if norm_plus_one and short in (
+                        "layers.0.self_attn.indexer.q_layernorm.weight",
+                        "layers.0.self_attn.indexer.k_layernorm.weight",
+                    ):
+                        val = (val.astype(mx.float32) + 1.0).astype(res["mtp_dtypes"].get(short, mx.float32))
+                    full_mtp[key] = val
+            mx.eval(list(full_mtp.values()))
+            mtp_fname = "model-mtp.safetensors"
+            mx.save_safetensors(str(out_dir / mtp_fname), full_mtp)
+            wmap = dict(res["key_map"])
+            for k in full_mtp:
+                wmap[k] = mtp_fname
+            idx_obj = dict(res["index_json"] or {"metadata": {}, "weight_map": {}})
+            idx_obj["weight_map"] = wmap
+            (out_dir / "model.safetensors.index.json").write_text(json.dumps(idx_obj, indent=2))
+            return out_dir
+
+        key_map = res["key_map"]
+        by_shard: dict[str, dict[str, mx.array]] = {s: {} for s in rewrite_shards}
         for k, v in updated.items():
-            assert k in w9, f"Unexpected key {k}"
-            assert tuple(v.shape) == tuple(w9[k].shape), f"Shape mismatch {k}: {v.shape} vs {w9[k].shape}"
-            assert v.dtype == w9[k].dtype, f"Dtype mismatch {k}: {v.dtype} vs {w9[k].dtype}"
-            w9[k] = v
-        mx.eval(list(w9.values()))
-        dst_s9 = out_dir / "model-00009-of-00017.safetensors"
-        if dst_s9.exists() or dst_s9.is_symlink():
-            dst_s9.unlink()
-        mx.save_safetensors(str(dst_s9), w9)
+            shard = key_map.get(k)
+            if shard is None:
+                raise KeyError(f"Export key {k} missing from checkpoint weight map")
+            by_shard[shard][k] = v
+
+        for shard_name, patch in by_shard.items():
+            w_shard = mx.load(str(self.model_dir / shard_name), stream=mx.cpu)
+            for k, v in patch.items():
+                assert k in w_shard, f"Unexpected key {k} in {shard_name}"
+                assert tuple(v.shape) == tuple(w_shard[k].shape), f"Shape mismatch {k}: {v.shape} vs {w_shard[k].shape}"
+                if v.dtype != w_shard[k].dtype:
+                    v = v.astype(w_shard[k].dtype)
+                w_shard[k] = v
+            mx.eval(list(w_shard.values()))
+            dst_shard = out_dir / shard_name
+            if dst_shard.exists() or dst_shard.is_symlink():
+                dst_shard.unlink()
+            mx.save_safetensors(str(dst_shard), w_shard)
         return out_dir
 
 
