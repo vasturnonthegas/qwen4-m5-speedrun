@@ -64,6 +64,28 @@ def wait_healthy(base_url: str, proc: subprocess.Popen | None, timeout: float = 
     raise TimeoutError(f"Server at {base_url} not healthy after {timeout}s")
 
 
+def get_metal_memory(base_url: str, reset_peak: bool = False) -> dict[str, Any]:
+    """Fetch Metal active/cache/peak memory snapshot from TensorFold's /health endpoint."""
+    qs = "?reset_peak=1" if reset_peak else ""
+    try:
+        health = http_json(f"{base_url}/health{qs}", timeout=15.0)
+    except Exception:
+        return {}
+    mem = health.get("memory") or {}
+    if not mem:
+        return {}
+    out: dict[str, Any] = {
+        "active_bytes": int(mem.get("active", 0) or 0),
+        "cache_bytes": int(mem.get("cache", 0) or 0),
+        "peak_bytes": int(mem.get("peak", 0) or 0),
+    }
+    for k in ("active", "cache", "peak"):
+        b = out[f"{k}_bytes"]
+        out[f"{k}_gib"] = round(b / (1024**3), 3)
+        out[f"{k}_gb"] = round(b / 1e9, 3)
+    return out
+
+
 def stream_completion(
     base_url: str,
     prompt: str,
@@ -72,11 +94,12 @@ def stream_completion(
     user_msg: str | None = None,
     model_name: str = "qwen4",
     timeout: float = 240.0,
+    draft: bool | None = None,
 ) -> dict[str, Any]:
     """Stream one greedy completion and measure exact TTFT, decode tok/s, e2e tok/s, and server timings."""
     if mode == "chat" and user_msg is not None:
         url = f"{base_url}/v1/chat/completions"
-        payload = {
+        payload: dict[str, Any] = {
             "model": model_name,
             "messages": [
                 {"role": "system", "content": "You are a helpful, concise, and accurate assistant."},
@@ -101,6 +124,8 @@ def stream_completion(
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+    if draft is False:
+        payload["draft"] = False
 
     req = urllib.request.Request(
         url,
@@ -115,6 +140,8 @@ def stream_completion(
     text_parts: list[str] = []
     usage: dict[str, Any] = {}
     timings: dict[str, Any] = {}
+    tf_runtime: dict[str, Any] = {}
+    speculative: dict[str, Any] = {}
 
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw_line in resp:
@@ -132,6 +159,10 @@ def stream_completion(
                 usage = ev["usage"]
             if "timings" in ev and ev["timings"]:
                 timings = ev["timings"]
+            if "tensorfold" in ev and isinstance(ev["tensorfold"], dict):
+                tf_runtime = ev["tensorfold"]
+            if "speculative" in ev and isinstance(ev["speculative"], dict):
+                speculative = ev["speculative"]
             choices = ev.get("choices") or []
             if choices:
                 c0 = choices[0]
@@ -152,6 +183,7 @@ def stream_completion(
     text = "".join(text_parts)
     comp_tokens = int(usage.get("completion_tokens") or timings.get("predicted_n") or chunks)
     prompt_tokens = int(usage.get("prompt_tokens") or timings.get("prompt_n") or 0)
+    cached_tokens = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
     ttft_s = (t_first - t_start) if t_first is not None else (t_end - t_start)
     decode_s = max((t_last - t_first) if (t_first and t_last and t_last > t_first) else (t_end - t_start), 1e-6)
     total_s = max(t_end - t_start, 1e-6)
@@ -164,18 +196,26 @@ def stream_completion(
     if server_prompt_tps == 0.0 and prompt_tokens > 0 and ttft_s > 0:
         server_prompt_tps = prompt_tokens / ttft_s
 
+    tf_tps = float(tf_runtime.get("tokens_per_second") or 0.0)
+    tf_prefill_s = tf_runtime.get("prefill_seconds")
+
     return {
         "text": text,
         "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
         "completion_tokens": comp_tokens,
         "chunks": chunks,
         "ttft_ms": round(ttft_s * 1000.0, 2),
         "total_s": round(total_s, 4),
         "wall_decode_tps": round(wall_decode_tps, 2),
         "server_decode_tps": round(server_decode_tps, 2),
+        "tf_server_decode_tps": round(tf_tps, 2) if tf_tps > 0 else 0.0,
+        "tf_prefill_s": round(float(tf_prefill_s), 4) if tf_prefill_s is not None else None,
         "decode_tps": round(server_decode_tps if server_decode_tps > 0 else wall_decode_tps, 2),
         "e2e_tps": round(e2e_tps, 2),
         "prompt_tps": round(server_prompt_tps, 2),
+        "token_sha": tf_runtime.get("token_sha"),
+        "speculative": speculative,
         "timings": timings,
     }
 
@@ -269,6 +309,46 @@ def get_process_rss_gb(pid: int | None) -> float:
         return 0.0
 
 
+def run_parity_check(base_url: str, mode: str = "completions") -> dict[str, Any]:
+    """Verify 100% greedy token_sha and text parity between speculative (draft=True) and serial (draft=False)."""
+    nonce = int(time.time())
+    probes = [
+        ("parity_code", chatml(f"[ref:{nonce}] Write a Python function `is_prime(n: int) -> bool` using trial division up to isqrt(n)."), 96),
+        ("parity_math", chatml(f"[ref:{nonce}] Solve step by step: 19 * 27 + 144 / 12. End with ANSWER: <number>."), 96),
+        ("parity_fact", chatml(f"[ref:{nonce}] What is the atomic number of Tungsten and what year was the Treaty of Westphalia signed?"), 96),
+    ]
+    cases = []
+    exact_matches = 0
+    for pid, prompt, max_toks in probes:
+        spec_r = stream_completion(base_url, prompt, max_toks, mode=mode, draft=True)
+        serial_r = stream_completion(base_url, prompt, max_toks, mode=mode, draft=False)
+        text_eq = spec_r["text"] == serial_r["text"]
+        sha_eq = (
+            spec_r.get("token_sha") is not None
+            and spec_r.get("token_sha") == serial_r.get("token_sha")
+        )
+        ok = bool(text_eq and (sha_eq or spec_r.get("token_sha") is None))
+        exact_matches += int(ok)
+        cases.append({
+            "id": pid,
+            "passed": ok,
+            "text_equal": text_eq,
+            "sha_equal": sha_eq,
+            "spec_sha": spec_r.get("token_sha"),
+            "serial_sha": serial_r.get("token_sha"),
+            "spec_tokens": spec_r["completion_tokens"],
+            "serial_tokens": serial_r["completion_tokens"],
+            "spec_decode_tps": spec_r["decode_tps"],
+            "serial_decode_tps": serial_r["decode_tps"],
+        })
+    return {
+        "passed": exact_matches,
+        "total": len(cases),
+        "all_exact": exact_matches == len(cases),
+        "cases": cases,
+    }
+
+
 def run_suite(
     base_url: str,
     name: str,
@@ -277,6 +357,7 @@ def run_suite(
     skip_ppl: bool = False,
     pid: int | None = None,
     notes: str = "",
+    parity_check: bool = False,
 ) -> dict[str, Any]:
     # Warmup
     print(f"[{name}] Running warmup...", flush=True)
@@ -287,15 +368,20 @@ def run_suite(
         mode=mode,
         user_msg="Say hello in one sentence.",
     )
+    metal_post_warmup = get_metal_memory(base_url, reset_peak=True)
 
     # Speed workloads
     speed_results = []
     for w in SPEED_WORKLOADS:
         print(f"[{name}] Speed workload: {w['id']} ({w['label']})...", flush=True)
         r = stream_completion(base_url, w["prompt"], w["max_tokens"], mode=mode)
+        spec = r.get("speculative") or {}
+        tpr = spec.get("tokens_per_round")
+        spec_str = f", tpr={tpr:.2f}" if isinstance(tpr, (int, float)) else ""
         print(
             f"   -> {r['decode_tps']:.2f} tok/s (wall={r['wall_decode_tps']:.2f}, "
-            f"pp={r['prompt_tps']:.1f} tok/s, ttft={r['ttft_ms']:.0f}ms, n={r['completion_tokens']})",
+            f"tf_srv={r['tf_server_decode_tps']:.2f}, pp={r['prompt_tps']:.1f} tok/s, "
+            f"ttft={r['ttft_ms']:.0f}ms, cached={r['cached_tokens']}, n={r['completion_tokens']}{spec_str})",
             flush=True,
         )
         speed_results.append(
@@ -305,11 +391,16 @@ def run_suite(
                 "decode_tps": r["decode_tps"],
                 "wall_decode_tps": r["wall_decode_tps"],
                 "server_decode_tps": r["server_decode_tps"],
+                "tf_server_decode_tps": r["tf_server_decode_tps"],
+                "tf_prefill_s": r["tf_prefill_s"],
                 "e2e_tps": r["e2e_tps"],
                 "prompt_tps": r["prompt_tps"],
                 "ttft_ms": r["ttft_ms"],
                 "prompt_tokens": r["prompt_tokens"],
+                "cached_tokens": r["cached_tokens"],
                 "completion_tokens": r["completion_tokens"],
+                "token_sha": r["token_sha"],
+                "speculative": spec,
                 "timings": r["timings"],
                 "sample_prefix": r["text"][:200],
                 "full_text": r["text"],
@@ -323,7 +414,17 @@ def run_suite(
     avg_e2e = round(statistics.mean(x["e2e_tps"] for x in speed_results), 2)
     short_decode = round(statistics.mean(x["decode_tps"] for x in speed_results[:3]), 2)
     long_pp = speed_results[-1]["prompt_tps"]
+    long_ttft_ms = speed_results[-1]["ttft_ms"]
+    short_avg_ttft_ms = round(statistics.mean(x["ttft_ms"] for x in speed_results[:3]), 2)
     rss_gb = get_process_rss_gb(pid)
+
+    spec_items = [x["speculative"] for x in speed_results if x.get("speculative")]
+    total_rounds = sum(int(s.get("rounds", 0) or 0) for s in spec_items)
+    total_drafted = sum(int(s.get("drafted", 0) or 0) for s in spec_items)
+    total_accepted = sum(int(s.get("accepted", 0) or 0) for s in spec_items)
+    total_spec_tokens = sum(int(x["completion_tokens"]) for x in speed_results if x.get("speculative"))
+    avg_tokens_per_round = round(total_spec_tokens / total_rounds, 3) if total_rounds > 0 else None
+    avg_acceptance_rate = round(total_accepted / total_drafted, 4) if total_drafted > 0 else None
 
     # Quality suite
     quality_summary: dict[str, Any] = {"skipped": True}
@@ -345,6 +446,8 @@ def run_suite(
                     "detail": msg,
                     "tokens": r["completion_tokens"],
                     "decode_tps": r["decode_tps"],
+                    "token_sha": r["token_sha"],
+                    "speculative": r["speculative"],
                     "output_snippet": r["text"][:240],
                 }
             )
@@ -359,12 +462,31 @@ def run_suite(
             "tasks": q_items,
         }
 
+    metal_post_suite = get_metal_memory(base_url, reset_peak=False)
+
+    # Optional speculative vs serial parity check
+    parity_summary: dict[str, Any] = {"skipped": True}
+    if parity_check:
+        print(f"[{name}] Running speculative vs serial SHA parity check...", flush=True)
+        parity_summary = {"skipped": False, **run_parity_check(base_url, mode=mode)}
+        print(
+            f"   -> Parity: {parity_summary['passed']}/{parity_summary['total']} exact SHA matches",
+            flush=True,
+        )
+
     # PPL check
     ppl_summary: dict[str, Any] = {"skipped": True}
     if not skip_ppl:
         print(f"[{name}] Running 8-passage perplexity check...", flush=True)
         ppl_summary = compute_ppl_llama(base_url, PPL_PASSAGES)
         print(f"   -> PPL: {ppl_summary.get('ppl')} (tokens={ppl_summary.get('tokens')})", flush=True)
+
+    startup_peak_gib = metal_post_warmup.get("peak_gib", 0.0)
+    suite_peak_gib = metal_post_suite.get("peak_gib", 0.0)
+    peak_metal_gib = max(startup_peak_gib, suite_peak_gib) or None
+    startup_peak_gb = metal_post_warmup.get("peak_gb", 0.0)
+    suite_peak_gb = metal_post_suite.get("peak_gb", 0.0)
+    peak_metal_gb = max(startup_peak_gb, suite_peak_gb) or None
 
     result = {
         "name": name,
@@ -376,12 +498,29 @@ def run_suite(
             "avg_wall_decode_tps": avg_wall_decode,
             "avg_e2e_tps": avg_e2e,
             "long_ctx_prompt_tps": long_pp,
+            "long_ctx_ttft_ms": long_ttft_ms,
+            "short_avg_ttft_ms": short_avg_ttft_ms,
+            "avg_tokens_per_round": avg_tokens_per_round,
+            "avg_acceptance_rate": avg_acceptance_rate,
             "rss_gb": rss_gb,
+            "active_metal_gib": metal_post_suite.get("active_gib"),
+            "active_metal_gb": metal_post_suite.get("active_gb"),
+            "suite_peak_metal_gib": suite_peak_gib or None,
+            "suite_peak_metal_gb": suite_peak_gb or None,
+            "peak_metal_gib": peak_metal_gib,
+            "peak_metal_gb": peak_metal_gb,
             "quality_passed": quality_summary.get("passed"),
             "quality_total": quality_summary.get("total"),
             "ppl": ppl_summary.get("ppl"),
+            "parity_passed": parity_summary.get("passed"),
+            "parity_total": parity_summary.get("total"),
             "baseline_char_match_pct": agreement.get("char_match_pct"),
         },
+        "metal_memory": {
+            "post_warmup_startup_peak": metal_post_warmup,
+            "post_suite": metal_post_suite,
+        },
+        "parity": parity_summary,
         "baseline_agreement": agreement,
         "speed": speed_results,
         "quality": quality_summary,
@@ -391,8 +530,11 @@ def run_suite(
     out_path = RESULTS_DIR / f"{name}.json"
     out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False))
     print(f"\n[{name}] SUMMARY: avg_decode={avg_decode} tok/s | short_avg={short_decode} tok/s | "
-          f"long_pp={long_pp} tok/s | quality={quality_summary.get('passed')}/{quality_summary.get('total')} | "
-          f"ppl={ppl_summary.get('ppl')} | rss={rss_gb} GB", flush=True)
+          f"long_pp={long_pp} tok/s | ttft_4k={long_ttft_ms}ms | tpr={avg_tokens_per_round} | "
+          f"quality={quality_summary.get('passed')}/{quality_summary.get('total')} | "
+          f"parity={parity_summary.get('passed')}/{parity_summary.get('total')} | "
+          f"peak_metal={peak_metal_gib} GiB ({peak_metal_gb} GB) | ppl={ppl_summary.get('ppl')} | rss={rss_gb} GB",
+          flush=True)
     print(f"[{name}] Saved -> {out_path}", flush=True)
     return result
 
@@ -406,13 +548,14 @@ def main() -> None:
     ap.add_argument("--mode", choices=["completions", "chat"], default="completions")
     ap.add_argument("--skip-quality", action="store_true")
     ap.add_argument("--skip-ppl", action="store_true")
+    ap.add_argument("--parity-check", action="store_true", help="Verify greedy draft=True vs draft=False SHA parity")
     ap.add_argument("--notes", default="")
     ap.add_argument("--log-file", default="")
     args = ap.parse_args()
 
     if args.url:
         run_suite(args.url.rstrip("/"), args.name, mode=args.mode, skip_quality=args.skip_quality,
-                  skip_ppl=args.skip_ppl, notes=args.notes)
+                  skip_ppl=args.skip_ppl, notes=args.notes, parity_check=args.parity_check)
         return
 
     if not args.cmd:
@@ -443,13 +586,14 @@ def main() -> None:
                 skip_ppl=args.skip_ppl,
                 pid=proc.pid,
                 notes=args.notes,
+                parity_check=args.parity_check,
             )
             res["load_time_s"] = round(load_s, 2)
             (RESULTS_DIR / f"{args.name}.json").write_text(json.dumps(res, indent=2, ensure_ascii=False))
         finally:
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                proc.wait(timeout=10)
+                proc.wait(timeout=15)
             except Exception:
                 try:
                     os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
