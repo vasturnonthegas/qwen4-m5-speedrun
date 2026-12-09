@@ -434,7 +434,13 @@ def _serve_mlx(args: argparse.Namespace, family: Any, model_dir: Path, context: 
     print(f"[tensorfold] {wired / 1024**3:.1f} GiB of weights kept resident", flush=True)
     # prompt chunks start where replies begin too, so a follow-up resumes where its latest reply began
     openers, assistant = message_markers(tokenizer)
-    steps = engine_kwargs.pop("prefill_steps", None) or (LaneEngine.prefill_step,)
+    explicit_step = getattr(args, "prefill_step", None)
+    if explicit_step is not None:
+        if int(explicit_step) < MIN_CHUNK:
+            raise ValueError(f"--prefill-step must be at least {MIN_CHUNK}, got {explicit_step}")
+        steps = (int(explicit_step),)
+    else:
+        steps = engine_kwargs.pop("prefill_steps", None) or (LaneEngine.prefill_step,)
     step = prefill_step.choose(lambda grid: LaneEngine(model, prefill_plan=PrefillPlan(grid)), steps,
                                memory_limit - PROCESS_BYTES, probe_tokens(tokenizer), context)
     plan = PrefillPlan(step, openers, MIN_CHUNK, assistant)
@@ -508,7 +514,8 @@ def _serve_mlx(args: argparse.Namespace, family: Any, model_dir: Path, context: 
     shown = "greedy" if float(sampling.get("temperature", 0.0) or 0.0) <= 0 else ", ".join(
         f"{k} {v}" for k, v in sampling.items())
     print(f"[tensorfold] serving {served} at http://{args.host}:{args.port}/v1 "
-          f"(sampling: {shown}; drafts: {'off' if args.no_drafts else 'on'}; "
+          f"(OpenAI /v1/chat/completions, /v1/completions, Anthropic /v1/messages; "
+          f"sampling: {shown}; drafts: {'off' if args.no_drafts else 'on'}; "
           f"context: {app.context_window or 'unlimited'}; loaded in {time.perf_counter() - started:.1f}s)", flush=True)
 
     def _terminate(signum: int, frame: Any) -> None:

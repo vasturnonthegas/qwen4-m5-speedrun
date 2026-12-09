@@ -10,11 +10,13 @@ from tensorfold.server.errors import RequestError
 from tensorfold.server.stopping import stop_options
 
 
-_INTEGER_FIELDS = {"seed", "top_k", "thinking_budget", "max_tokens", "max_completion_tokens"}
+_INTEGER_FIELDS = {"seed", "top_k", "thinking_budget", "max_tokens", "max_completion_tokens", "cache_prefix_len"}
 
 
 def parse_numbers(fields: dict[str, Any]) -> dict[str, Any]:
     stop_options(fields)
+    if "return_token_ids" in fields and fields["return_token_ids"] is not None and type(fields["return_token_ids"]) is not bool:
+        raise RequestError("return_token_ids must be a boolean or null")
     parsed = dict(fields)
     for name in (*sorted(_INTEGER_FIELDS), "temperature", "top_p", "min_p"):
         value = fields.get(name)
@@ -34,6 +36,8 @@ def parse_numbers(fields: dict[str, Any]) -> dict[str, Any]:
             raise RequestError(f"{name} must be {kind} or null") from exc
         if name == "min_p" and not 0.0 <= number <= 1.0:
             raise RequestError("min_p must be between 0 and 1, or null")
+        if name == "cache_prefix_len" and number < 0:
+            raise RequestError("cache_prefix_len must be non-negative")
         parsed[name] = max(0, number) if name == "top_k" else number
     return parsed
 

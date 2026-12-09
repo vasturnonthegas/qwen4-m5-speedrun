@@ -37,7 +37,8 @@ class PrefillPlan:
         if self.openers:
             at = np.flatnonzero(np.isin(ids, self.openers))
             if len(at) > 1:
-                found.add(int(at[1]))
+                # Include the first few message openers so multi-header system+tools templates still land on the first user turn.
+                found.update(int(pos) for pos in at[1:4])
         k, n = len(self.assistant), len(ids)
         if k and n >= k:
             hit = np.ones(n - k + 1, dtype=bool)

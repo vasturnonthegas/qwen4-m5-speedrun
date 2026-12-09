@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 def longest_common_prefix(a: list[int], b: list[int]) -> int:
     n = 0
@@ -25,15 +25,25 @@ def extends(longer: list[int], shorter: list[int]) -> bool:
 
 
 def choose_checkpoints(
-    history_len: int, cached: int, last_prompt: list[int] | None, prompt: list[int]
+    history_len: int,
+    cached: int,
+    last_prompt: list[int] | None,
+    prompt: list[int],
+    chunk_starts: Sequence[int] = (),
 ) -> list[int]:
-    """Keep history and stable-prefix boundaries outside the reused prefix and before the prompt end for differently rendered next turns."""
+    """Keep 2048-grid chunk starts, history, and stable-prefix boundaries outside the reused prefix and before the prompt end."""
 
-    candidates = {int(history_len)}
+    candidates = {int(s) for s in chunk_starts if int(s) > 0}
+    if int(history_len) > 0:
+        candidates.add(int(history_len))
     if last_prompt:
         stable = longest_common_prefix(last_prompt, prompt)
-        if 0 < stable < int(history_len) and stable >= int(history_len) // 2:
-            candidates.add(stable)
+        if 0 < stable < len(prompt):
+            if history_len > 0:
+                if stable < int(history_len) and stable >= int(history_len) // 2:
+                    candidates.add(stable)
+            elif stable >= 256:
+                candidates.add(stable)
     return sorted(at for at in candidates if int(cached) < at < len(prompt))
 
 
