@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import mlx.core as mx
@@ -338,6 +339,89 @@ _DOWN_TO_PF = r"""
   }
 """
 
+_Q2_MOE_OPT = os.environ.get("Q2_MOE_OPT", "1") != "0"
+_Q2_MOE_DRPS = 4
+
+_MOE_TOPK_ONLY = r"""
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int R = dims[0];
+  for (int r = int(sg); r < R; r += 8) {
+    float v[NE / 32];
+    for (int j = 0; j < NE / 32; j++) v[j] = LOGITS[r * NL + j * 32 + int(lane)];
+    float picked[NORM_K];
+    int ids[TOPK];
+    for (int round = 0; round < NORM_K; round++) {
+      float best = v[0];
+      int bid = int(lane);
+      for (int j = 1; j < NE / 32; j++) {
+        const float vj = v[j];
+        if (vj > best) { best = vj; bid = j * 32 + int(lane); }
+      }
+      const float gbest = simd_max(best);
+      const int gbid = simd_min(best == gbest ? bid : NE);
+      picked[round] = gbest;
+      if (round < TOPK) ids[round] = gbid;
+      if (int(lane) == (gbid & 31)) v[gbid >> 5] = -INFINITY;
+    }
+    if (lane == 0) {
+      float total = 0.0f;
+      float ex[NORM_K];
+      for (int kk = 0; kk < NORM_K; kk++) { ex[kk] = metal::exp(picked[kk] - picked[0]); total += ex[kk]; }
+      for (int kk = 0; kk < TOPK; kk++) {
+        PICK[r * TOPK + kk] = uint32_t(ids[kk]);
+        WTS[r * TOPK + kk] = float(bfloat(ex[kk] / total));
+      }
+    }
+  }
+"""
+
+_GATEUP_PICKED = r"""
+  const uint lane = thread_index_in_simdgroup;
+  const uint g = simdgroup_index_in_threadgroup;
+  const int y = int(threadgroup_position_in_grid.y);
+  const int b = int(threadgroup_position_in_grid.z);
+  const int R = rows[0];
+  constexpr int SLOTS = TOPK + 1;
+  const int slot = y / R, r = y % R;
+  const int p = r * SLOTS + slot;
+  const bool shared = slot == TOPK;
+  const size_t e = shared ? 0 : size_t(PICK[r * TOPK + slot]);
+  const int row0 = b * (SG * RPS) + int(g) * RPS;
+  constexpr int KB = K / 2;
+  constexpr int KG = K / 32;
+  const device uint8_t* gw = (const device uint8_t*)(shared ? SGW : GW) + (e * N + row0) * KB + lane * 8;
+  const device uint8_t* uw = (const device uint8_t*)(shared ? SUW : UW) + (e * N + row0) * KB + lane * 8;
+  const device bfloat* gs = (shared ? SGS : GS) + (e * N + row0) * KG + lane / 2;
+  const device bfloat* gb = (shared ? SGB : GB) + (e * N + row0) * KG + lane / 2;
+  const device bfloat* us = (shared ? SUS : US) + (e * N + row0) * KG + lane / 2;
+  const device bfloat* ub = (shared ? SUB : UB) + (e * N + row0) * KG + lane / 2;
+  const device bfloat* x = X + r * K + lane * 16;
+  float xt[16];
+  float ag[RPS], au[RPS];
+  for (int row = 0; row < RPS; row++) { ag[row] = 0.0f; au[row] = 0.0f; }
+  for (int k0 = 0; k0 < K; k0 += 512) {
+    const float sum = load16_u4(x, xt);
+    ushort4 wg[RPS], wu[RPS];
+    float fgs[RPS], fgb[RPS], fus[RPS], fub[RPS];
+    for (int row = 0; row < RPS; row++) {
+      wg[row] = *((const device ushort4*)(gw + row * KB));
+      wu[row] = *((const device ushort4*)(uw + row * KB));
+      fgs[row] = float(gs[row * KG]); fgb[row] = float(gb[row * KG]);
+      fus[row] = float(us[row * KG]); fub[row] = float(ub[row * KG]);
+    }
+    for (int row = 0; row < RPS; row++) {
+      ag[row] += qdot16_reg(wg[row], xt, fgs[row], fgb[row], sum);
+      au[row] += qdot16_reg(wu[row], xt, fus[row], fub[row], sum);
+    }
+    gw += 256; uw += 256; gs += 16; gb += 16; us += 16; ub += 16; x += 512;
+  }
+  for (int row = 0; row < RPS; row++) {
+    const float gv = simd_sum(ag[row]), uv = simd_sum(au[row]);
+    if (lane == 0) ACT[p * N + row0 + row] = bfloat(bsilu(float(bfloat(gv))) * float(bfloat(uv)));
+  }
+"""
+
 
 # Any MLX affine width: a lane reads VPT codes a step (MLX's qmv_fast widths) from its rows' bit streams.
 _AFFINE_EXPERTS = LANE_CODES + r"""
@@ -445,6 +529,17 @@ _EXPERT_DOWN_Y_Q = r"""
 """
 
 
+def _is_q4_g32(*linears: Any) -> bool:
+    for l in linears:
+        cached = getattr(l, "_q4_g32", None)
+        if cached is None:
+            cached = (int(getattr(l, "bits", 4)) == 4 and int(getattr(l, "group_size", 32)) == 32)
+            l.__dict__["_q4_g32"] = cached
+        if not cached:
+            return False
+    return True
+
+
 def _format(*linears: Any) -> tuple[int, int]:
     """The one (bits, group size) of linears that a kernel reads together."""
 
@@ -477,37 +572,59 @@ def router(x: mx.array, gate_weight: mx.array, *, threads: int = 256, dtype: Any
 def moe_forward(x: mx.array, logits: mx.array, top_k: int, n_experts: int,
                 gate: Any, up: Any, down: Any, shared: tuple[Any, Any, Any],
                 *, norm_top_k: int | None = None) -> tuple[str, tuple[mx.array, ...]]:
-    """L2/SLC Tile-Outer hardware-coalesced MoE (g4s4_d4s4_PF): 0.00e+00 bit-exact to stock qdot16 across R=1..16."""
+    """L2/SLC Tile-Outer hardware-coalesced MoE (g4s4_d4s4_PF) + Q2 duplicate-expert coalescing."""
 
     rows, dims = x.shape
     width = int(gate.weight.shape[1])
     out_dims = int(down.weight.shape[1])
     sg, su, sd = shared
-    wb, wg = _format(gate, up, down)
-    swb, swg = _format(sg, su, sd)
     norm_k = top_k if norm_top_k is None else max(top_k, int(norm_top_k))
-    if (wb, wg, swb, swg) != (4, 32, 4, 32) or dims % 512 or width != 512 or out_dims % 16:
+    if not _is_q4_g32(gate, up, down, sg, su, sd):
+        wb, wg = _format(gate, up, down)
+        swb, swg = _format(sg, su, sd)
+        if (wb, wg, swb, swg) != (4, 32, 4, 32):
+            act, picks, weights = expert_gateup(x, logits, top_k, n_experts, gate, up, shared=(sg, su))
+            return "grouped", (expert_down_y(act, picks, down, sd), weights, logits)
+    if dims % 512 or width != 512 or out_dims % 16:
         act, picks, weights = expert_gateup(x, logits, top_k, n_experts, gate, up, shared=(sg, su))
         return "grouped", (expert_down_y(act, picks, down, sd), weights, logits)
 
     nl = int(logits.shape[-1])
     slots = top_k + 1
     grps, gsg = 4, 4
-    drps, dsg = 4, 4
+    drps, dsg = (_Q2_MOE_DRPS if _Q2_MOE_OPT else 4), 4
 
-    k_gu = kernel("r06_gu_to_pf", _GATEUP_TO_PF,
-                  ["X", "LOGITS", "rows", "GW", "GS", "GB", "UW", "US", "UB",
-                   "SGW", "SGS", "SGB", "SUW", "SUS", "SUB"],
-                  ["ACT", "PICK", "WTS"], header=_R06_HEADER)
-    act, picks, weights = k_gu(
-        inputs=[x, logits, count(rows), gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
-                sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases],
-        template=[("K", dims), ("N", width), ("TOPK", top_k), ("NORM_K", norm_k), ("NE", n_experts), ("NL", nl),
-                  ("RPS", grps), ("SG", gsg)],
-        grid=(32 * gsg, rows * slots, width // (grps * gsg)), threadgroup=(32 * gsg, 1, 1),
-        output_shapes=[(rows, slots, width), (rows, top_k), (rows, top_k)],
-        output_dtypes=[mx.bfloat16, mx.uint32, mx.float32],
-    )
+    if _Q2_MOE_OPT and rows <= 8 and n_experts % 32 == 0:
+        k_tk = kernel("q2_moe_topk", _MOE_TOPK_ONLY, ["LOGITS", "dims"], ["PICK", "WTS"])
+        picks, weights = k_tk(
+            inputs=[logits, count(rows)],
+            template=[("NE", n_experts), ("TOPK", top_k), ("NORM_K", norm_k), ("NL", nl)],
+            grid=(256, 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(rows, top_k), (rows, top_k)], output_dtypes=[mx.uint32, mx.float32])
+        k_gu = kernel("q2_gu_picked", _GATEUP_PICKED,
+                      ["X", "PICK", "rows", "GW", "GS", "GB", "UW", "US", "UB",
+                       "SGW", "SGS", "SGB", "SUW", "SUS", "SUB"],
+                      ["ACT"], header=_R06_HEADER)
+        act = k_gu(
+            inputs=[x, picks, count(rows), gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
+                    sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases],
+            template=[("K", dims), ("N", width), ("TOPK", top_k), ("RPS", grps), ("SG", gsg)],
+            grid=(32 * gsg, rows * slots, width // (grps * gsg)), threadgroup=(32 * gsg, 1, 1),
+            output_shapes=[(rows, slots, width)], output_dtypes=[mx.bfloat16])[0]
+    else:
+        k_gu = kernel("r06_gu_to_pf", _GATEUP_TO_PF,
+                      ["X", "LOGITS", "rows", "GW", "GS", "GB", "UW", "US", "UB",
+                       "SGW", "SGS", "SGB", "SUW", "SUS", "SUB"],
+                      ["ACT", "PICK", "WTS"], header=_R06_HEADER)
+        act, picks, weights = k_gu(
+            inputs=[x, logits, count(rows), gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
+                    sg.weight, sg.scales, sg.biases, su.weight, su.scales, su.biases],
+            template=[("K", dims), ("N", width), ("TOPK", top_k), ("NORM_K", norm_k), ("NE", n_experts), ("NL", nl),
+                      ("RPS", grps), ("SG", gsg)],
+            grid=(32 * gsg, rows * slots, width // (grps * gsg)), threadgroup=(32 * gsg, 1, 1),
+            output_shapes=[(rows, slots, width), (rows, top_k), (rows, top_k)],
+            output_dtypes=[mx.bfloat16, mx.uint32, mx.float32],
+        )
     k_dn = kernel("r06_dn_to_pf", _DOWN_TO_PF,
                   ["ACT", "PICK", "rows", "DW", "DS", "DB", "SDW", "SDS", "SDB"], ["Y"], header=_R06_HEADER)
     y = k_dn(

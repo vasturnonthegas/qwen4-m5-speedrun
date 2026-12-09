@@ -102,7 +102,8 @@ class FlashNext(MTPDrafts):
                         ids = np.array(sorted(set(ids.tolist()) | set(extra)), dtype=np.uint32)
                 self._draft_ids = mx.array(ids)
                 self._draft_head = cut_head(model.lm_head, ids)
-                dh_mode = os.environ.get("TF_DHEAD_MODE", "m1_4b").strip().lower()
+                default_dh = "m2_2b" if os.environ.get("Q2_DHEAD_2B", "0") == "1" else "m1_4b"
+                dh_mode = os.environ.get("TF_DHEAD_MODE", default_dh).strip().lower()
                 if dh_mode != "stock":
                     self._fast_dhead = FastOutputHead(self._draft_head, dh_mode, ids=self._draft_ids, name="draft_head")
             self.queued_chains = os.environ.get("TF_FLASH_QUEUED", "1") != "0"

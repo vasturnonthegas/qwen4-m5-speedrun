@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Sequence
 
 import mlx.core as mx
@@ -51,6 +52,56 @@ _ATTN_PREP = r"""
   if (isq) Q[(r * NQ + head) * HD + d] = bfloat(out);
   else if (isi) IQ[(r * NI + head - NQ - NKV) * IHD + d] = bfloat(out);
   else Kout[(r * NKV + head - NQ) * HD + d] = bfloat(out);
+"""
+
+_Q2_ATTN_OPT = os.environ.get("Q2_ATTN_OPT", "1") != "0"
+
+_ATTN_PREP_KV = r"""
+  // Fused attn_prep + contiguous [1, NKV, R, HD] K/V layout: eliminates k/v transpose + copy per sparse layer.
+  const int d = int(thread_position_in_threadgroup.x);
+  const int head = int(threadgroup_position_in_grid.y);
+  const int r = int(threadgroup_position_in_grid.z);
+  const int R = int(P_shape[0]);
+  if (head >= NQ + NKV && head < NQ + 2 * NKV) {
+    if (d < HD) {
+      const int vh = head - NQ - NKV;
+      Vout[(size_t(vh) * R + r) * HD + d] = P[r * PW + NQ * 2 * HD + (NKV + vh) * HD + d];
+    }
+    return;
+  }
+  const bool isq = head < NQ;
+  const bool isi = head >= NQ + 2 * NKV;
+  const int width = isi ? IHD : HD;
+  const bool live = d < width;
+  int src;
+  if (isq) src = r * PW + head * 2 * HD + d;
+  else if (!isi) src = r * PW + NQ * 2 * HD + (head - NQ) * HD + d;
+  else src = r * PW + NQ * 2 * HD + 2 * NKV * HD + (head - NQ - 2 * NKV) * IHD + d;
+  threadgroup float part[HD / 32];
+  threadgroup float normed[HD];
+  const float x = live ? float(P[src]) : 0.0f;
+  float ss = simd_sum(x * x);
+  if (thread_index_in_simdgroup == 0) part[simdgroup_index_in_threadgroup] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (int k = 0; k < width / 32; k++) total += part[k];
+  const float inv = metal::rsqrt(total / float(width) + eps[0]);
+  const float nw = live ? (isq ? QW[d] : (isi ? IW[d] : KW[d])) : 0.0f;
+  normed[d] = float(bfloat((x * inv) * nw));
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!live) return;
+  float out = normed[d];
+  if (d < RD) {
+    const int hr = RD / 2;
+    const int i = d % hr;
+    const float freq = metal::exp2(-(float(i) / float(hr)) * LOG2BASE[0]);
+    const float angle = float(POS[r]) * freq;
+    const float c = metal::fast::cos(angle), s = metal::fast::sin(angle);
+    out = d < hr ? normed[d] * c - normed[d + hr] * s : normed[d - hr] * s + normed[d] * c;
+  }
+  if (isq) Q[(r * NQ + head) * HD + d] = bfloat(out);
+  else if (isi) IQ[(r * NI + head - NQ - 2 * NKV) * IHD + d] = bfloat(out);
+  else Kout[(size_t(head - NQ) * R + r) * HD + d] = bfloat(out);
 """
 
 _IDX_POOL = r"""
@@ -500,6 +551,23 @@ def attn_prep(projected: mx.array, positions: mx.array, q_norm: mx.array, k_norm
                                        (rows, index_heads, index_dim)],
                         output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16]))
 
+
+def attn_prep_kv(projected: mx.array, positions: mx.array, q_norm: mx.array, k_norm: mx.array, index_norm: mx.array,
+                 eps: mx.array, *, q_heads: int, kv_heads: int, head_dim: int, index_heads: int, index_dim: int,
+                 rotary_dim: int, base: float) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Normalized & rotated q, contiguous [1, NKV, R, HD] k & v, and rotated indexer q."""
+
+    rows, width = projected.shape
+    run = kernel("q2_attn_prep_kv", _ATTN_PREP_KV, ["P", "POS", "QW", "KW", "IW", "eps", "LOG2BASE"],
+                 ["Q", "Kout", "Vout", "IQ"])
+    return tuple(run(inputs=[projected, padded(positions), q_norm, k_norm, index_norm, eps, log2(base)],
+                     template=[("NQ", q_heads), ("NKV", kv_heads), ("HD", head_dim), ("RD", rotary_dim),
+                               ("PW", width), ("NI", index_heads), ("IHD", index_dim)],
+                     grid=(head_dim, q_heads + 2 * kv_heads + index_heads, rows), threadgroup=(head_dim, 1, 1),
+                     output_shapes=[(rows, q_heads, head_dim), (1, kv_heads, rows, head_dim),
+                                    (1, kv_heads, rows, head_dim), (rows, index_heads, index_dim)],
+                     output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16, mx.bfloat16]))
+
 def index_pool(raw: mx.array, start: int, stop: int, norm: mx.array, eps: mx.array, *, rotary_dim: int,
                base: float, relative: bool = False) -> mx.array:
     """Pooled keys [stop - start, DI] of blocks [start, stop) from raw keys; ``relative``: raw row 0 is key 4 start."""
@@ -833,4 +901,13 @@ def warm_decode(*, heads: int, kv_heads: int, dims: int, index_heads: int, index
         outs.append(attention_rows_split(q, keys, keys, side, side, cnt - 1, [cnt], None, [False], scale, gate=gate))
     raw = mx.zeros((8, index_dims), dtype=mx.bfloat16)
     outs.append(index_pool(raw, 1, 3, norm, eps, rotary_dim=rotary_dim, base=base, relative=True))
+    if _Q2_ATTN_OPT:
+        hnorm = mx.ones((dims,), dtype=mx.float32)
+        inorm = norm if int(norm.shape[0]) == index_dims else mx.ones((index_dims,), dtype=mx.float32)
+        for wrows in (1, 2, 6):
+            p = mx.zeros((wrows, width), dtype=mx.bfloat16)
+            pos = mx.arange(0, max(wrows, 8), dtype=mx.int32)
+            outs.extend(attn_prep_kv(p, pos, hnorm, hnorm, inorm, eps, q_heads=heads, kv_heads=kv_heads,
+                                     head_dim=dims, index_heads=index_heads, index_dim=index_dims,
+                                     rotary_dim=rotary_dim, base=base))
     mx.eval(outs)

@@ -15,6 +15,8 @@ from mlx_lm.models.switch_layers import SwitchGLU
 
 from tensorfold.kernels.qwen.flash_next.v1 import prefill, prefill_mm, prefill_norms
 
+_R14_TOPK_A0 = int(os.environ.get("TF_R14_TOPK_A0", "0") or 0)
+
 
 @dataclass
 class Config:
@@ -588,7 +590,7 @@ class SparseMoE(nn.Module):
         experts = mx.argpartition(probs, kth=-self.top_k, axis=-1)[..., -self.top_k:]
         weights = mx.take_along_axis(probs, experts, axis=-1)
         weights = weights / weights.sum(axis=-1, keepdims=True)
-        r14_k = int(os.environ.get("TF_R14_TOPK_A0", "0") or 0)
+        r14_k = _R14_TOPK_A0
         if 0 < r14_k < self.top_k and not getattr(self, "_is_mtp_moe", False):
             order = mx.argsort(-weights, axis=-1)[..., :r14_k]
             experts = mx.take_along_axis(experts, order, axis=-1)

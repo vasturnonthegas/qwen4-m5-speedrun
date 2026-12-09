@@ -418,6 +418,209 @@ _MPP_HEADER = r"""
 using namespace mpp::tensor_ops;
 """
 
+_HC_NORM_XSUM_NONE_256 = r"""
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int s = int(threadgroup_position_in_grid.x);
+  const int r = int(threadgroup_position_in_grid.y);
+  const int R = mdims[0];
+  constexpr int W = S * D;
+  constexpr int P = (D / 64) / 8;
+  threadgroup float part[32];
+
+  float hv0[P], hv1[P];
+  for (int p = 0; p < P; p++) {
+    const int sg_orig = p * 8 + int(sg);
+    const int d0 = (sg_orig * 2) * 32 + int(lane);
+    const int d1 = (sg_orig * 2 + 1) * 32 + int(lane);
+    const int e0 = s * D + d0;
+    const int e1 = s * D + d1;
+    const float h0 = float(H[size_t(r) * W + e0]);
+    const float h1 = float(H[size_t(r) * W + e1]);
+    HN[size_t(r) * W + e0] = bfloat(h0);
+    HN[size_t(r) * W + e1] = bfloat(h1);
+    hv0[p] = h0;
+    hv1[p] = h1;
+    const float ss = simd_sum(fma(h1, h1, h0 * h0));
+    if (lane == 0) part[sg_orig] = ss;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (int i = 0; i < 32; i++) total += part[i];
+  const float rinv = metal::rsqrt(total / float(D) + eps[0]);
+
+  for (int p = 0; p < P; p++) {
+    const int sg_orig = p * 8 + int(sg);
+    const int g0 = sg_orig * 2;
+    const int g1 = g0 + 1;
+    const int e0 = s * D + g0 * 32 + int(lane);
+    const int e1 = s * D + g1 * 32 + int(lane);
+    const float nrm0 = float(bfloat((hv0[p] * rinv) * NW[e0]));
+    const float nrm1 = float(bfloat((hv1[p] * rinv) * NW[e1]));
+    NORMED[size_t(r) * W + e0] = bfloat(nrm0);
+    NORMED[size_t(r) * W + e1] = bfloat(nrm1);
+    const float gs0 = simd_sum(nrm0);
+    const float gs1 = simd_sum(nrm1);
+    if (lane == 0) {
+      XS[(s * (D / 32) + g0) * R + r] = gs0;
+      XS[(s * (D / 32) + g1) * R + r] = gs1;
+    }
+  }
+"""
+
+_HC_NORM_XSUM_PLAIN_256 = r"""
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int s = int(threadgroup_position_in_grid.x);
+  const int r = int(threadgroup_position_in_grid.y);
+  const int R = mdims[0];
+  constexpr int W = S * D;
+  constexpr int P = (D / 64) / 8;
+  threadgroup float part[32];
+
+  const float inj = float(INJ[r * S + s]);
+  float hv0[P], hv1[P];
+  for (int p = 0; p < P; p++) {
+    const int sg_orig = p * 8 + int(sg);
+    const int d0 = (sg_orig * 2) * 32 + int(lane);
+    const int d1 = (sg_orig * 2 + 1) * 32 + int(lane);
+    const int e0 = s * D + d0;
+    const int e1 = s * D + d1;
+    const float br0 = float(BR[size_t(r) * D + d0]);
+    const float br1 = float(BR[size_t(r) * D + d1]);
+    const float h0 = float(bfloat(float(H[size_t(r) * W + e0]) + float(bfloat(br0 * inj))));
+    const float h1 = float(bfloat(float(H[size_t(r) * W + e1]) + float(bfloat(br1 * inj))));
+    HN[size_t(r) * W + e0] = bfloat(h0);
+    HN[size_t(r) * W + e1] = bfloat(h1);
+    hv0[p] = h0;
+    hv1[p] = h1;
+    const float ss = simd_sum(fma(h1, h1, h0 * h0));
+    if (lane == 0) part[sg_orig] = ss;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (int i = 0; i < 32; i++) total += part[i];
+  const float rinv = metal::rsqrt(total / float(D) + eps[0]);
+
+  for (int p = 0; p < P; p++) {
+    const int sg_orig = p * 8 + int(sg);
+    const int g0 = sg_orig * 2;
+    const int g1 = g0 + 1;
+    const int e0 = s * D + g0 * 32 + int(lane);
+    const int e1 = s * D + g1 * 32 + int(lane);
+    const float nrm0 = float(bfloat((hv0[p] * rinv) * NW[e0]));
+    const float nrm1 = float(bfloat((hv1[p] * rinv) * NW[e1]));
+    NORMED[size_t(r) * W + e0] = bfloat(nrm0);
+    NORMED[size_t(r) * W + e1] = bfloat(nrm1);
+    const float gs0 = simd_sum(nrm0);
+    const float gs1 = simd_sum(nrm1);
+    if (lane == 0) {
+      XS[(s * (D / 32) + g0) * R + r] = gs0;
+      XS[(s * (D / 32) + g1) * R + r] = gs1;
+    }
+  }
+"""
+
+_HC_NORM_XSUM_ADD_256 = r"""
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int s = int(threadgroup_position_in_grid.x);
+  const int r = int(threadgroup_position_in_grid.y);
+  const int R = mdims[0];
+  constexpr int W = S * D;
+  constexpr int P = (D / 64) / 8;
+  threadgroup float part[32];
+
+  float hv0[P], hv1[P];
+  for (int p = 0; p < P; p++) {
+    const int sg_orig = p * 8 + int(sg);
+    const int d0 = (sg_orig * 2) * 32 + int(lane);
+    const int d1 = (sg_orig * 2 + 1) * 32 + int(lane);
+    const int e0 = s * D + d0;
+    const int e1 = s * D + d1;
+    const float h0 = float(bfloat(float(H[size_t(r) * W + e0]) + float(BR[size_t(r) * D + d0])));
+    const float h1 = float(bfloat(float(H[size_t(r) * W + e1]) + float(BR[size_t(r) * D + d1])));
+    HN[size_t(r) * W + e0] = bfloat(h0);
+    HN[size_t(r) * W + e1] = bfloat(h1);
+    hv0[p] = h0;
+    hv1[p] = h1;
+    const float ss = simd_sum(fma(h1, h1, h0 * h0));
+    if (lane == 0) part[sg_orig] = ss;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (int i = 0; i < 32; i++) total += part[i];
+  const float rinv = metal::rsqrt(total / float(D) + eps[0]);
+
+  for (int p = 0; p < P; p++) {
+    const int sg_orig = p * 8 + int(sg);
+    const int g0 = sg_orig * 2;
+    const int g1 = g0 + 1;
+    const int e0 = s * D + g0 * 32 + int(lane);
+    const int e1 = s * D + g1 * 32 + int(lane);
+    const float nrm0 = float(bfloat((hv0[p] * rinv) * NW[e0]));
+    const float nrm1 = float(bfloat((hv1[p] * rinv) * NW[e1]));
+    NORMED[size_t(r) * W + e0] = bfloat(nrm0);
+    NORMED[size_t(r) * W + e1] = bfloat(nrm1);
+    const float gs0 = simd_sum(nrm0);
+    const float gs1 = simd_sum(nrm1);
+    if (lane == 0) {
+      XS[(s * (D / 32) + g0) * R + r] = gs0;
+      XS[(s * (D / 32) + g1) * R + r] = gs1;
+    }
+  }
+"""
+
+_HC_NORM_XSUM_GROUPED = r"""
+  const uint t = thread_position_in_threadgroup.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int s = int(threadgroup_position_in_grid.x);
+  const int r = int(threadgroup_position_in_grid.y);
+  const int R = mdims[0];
+  constexpr int W = S * D;
+  constexpr int NT = D / 256;
+  threadgroup float part[NT][8];
+
+  const float inj = float(INJ[r * S + s]);
+  const float sg_gate = bsig(float(bfloat(LG[r * NL + NL - 1])));
+  float wts_r[TOPK];
+  for (int k = 0; k < TOPK; k++) wts_r[k] = WTS[r * TOPK + k];
+
+  float hv_reg[NT];
+  for (int j = 0; j < NT; j++) {
+    const int d = j * 256 + int(t);
+    const int e = s * D + d;
+    float routed = 0.0f;
+    for (int k = 0; k < TOPK; k++) routed = fma(float(Y[(r * (TOPK + 1) + k) * D + d]), wts_r[k], routed);
+    const float shared = float(bfloat(float(Y[(r * (TOPK + 1) + TOPK) * D + d]) * sg_gate));
+    const float branch = float(bfloat(float(bfloat(routed)) + shared));
+    const float hv = float(bfloat(float(H[size_t(r) * W + e]) + float(bfloat(branch * inj))));
+    HN[size_t(r) * W + e] = bfloat(hv);
+    hv_reg[j] = hv;
+    const float ss = simd_sum(hv * hv);
+    if (lane == 0) part[j][sg] = ss;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (int j = 0; j < NT; j++) {
+    float bj = 0.0f;
+    for (int k = 0; k < 8; k++) bj += part[j][k];
+    total += bj;
+  }
+  const float rinv = metal::rsqrt(total / float(D) + eps[0]);
+
+  for (int j = 0; j < NT; j++) {
+    const int grp_local = j * 8 + int(sg);
+    const int d = grp_local * 32 + int(lane);
+    const int e = s * D + d;
+    const float nrm = float(bfloat((hv_reg[j] * rinv) * NW[e]));
+    NORMED[size_t(r) * W + e] = bfloat(nrm);
+    const float gsum = simd_sum(nrm);
+    if (lane == 0) XS[(s * (D / 32) + grp_local) * R + r] = gsum;
+  }
+"""
+
 _HC_NORM_XSUM_NONE = r"""
   const uint lane = thread_index_in_simdgroup;
   const uint sg = simdgroup_index_in_threadgroup;
@@ -843,6 +1046,13 @@ _HC_UP_M5_SRAM = r"""
 """
 
 
+_UP_NT_BY_ID: dict[int, int] = {}
+_R07_HC_M5 = os.environ.get("R07_HC_M5", "1")
+_R07_HC_KS = os.environ.get("R07_HC_KS", "")
+_Q2_HC_OPT = os.environ.get("Q2_HC_OPT", "1") != "0"
+_Q2_HC_UP_NT64 = os.environ.get("Q2_HC_UP_NT64", "1") != "0"
+
+
 def pack_m5(down: QWeights, up: QWeights, *, streams: int, low: int, nt: int = 32) -> tuple[mx.array, mx.array, int, mx.array, mx.array]:
     """Pre-tile 4-bit g32 HC down & up weights for M5 Metal 4 mpp::tensor_ops."""
 
@@ -859,12 +1069,14 @@ def pack_m5(down: QWeights, up: QWeights, *, streams: int, low: int, nt: int = 3
     dw_t = lane_qmm.tile_weight(dw, nt, 32, bits=4)
     dsbt = lane_qmm.pack_scales(ds, db)
     gl = low // 32
-    uw = up.weight.reshape(streams, dims // nt, nt, gl, 4).transpose(1, 0, 3, 2, 4)
+    q2_up_nt = 64 if (_Q2_HC_OPT and _Q2_HC_UP_NT64 and dims % 64 == 0) else nt
+    uw = up.weight.reshape(streams, dims // q2_up_nt, q2_up_nt, gl, 4).transpose(1, 0, 3, 2, 4)
     uw_t = mx.contiguous(uw.reshape(-1))
-    us = up.scales.reshape(streams, dims // nt, nt, gl).transpose(1, 0, 3, 2)
-    ub = up.biases.reshape(streams, dims // nt, nt, gl).transpose(1, 0, 3, 2)
+    us = up.scales.reshape(streams, dims // q2_up_nt, q2_up_nt, gl).transpose(1, 0, 3, 2)
+    ub = up.biases.reshape(streams, dims // q2_up_nt, q2_up_nt, gl).transpose(1, 0, 3, 2)
     usbt = mx.contiguous(mx.stack([us, ub], axis=-1).astype(mx.bfloat16))
     mx.eval(dw_t, dsbt, uw_t, usbt)
+    _UP_NT_BY_ID[id(uw_t)] = q2_up_nt
     return dw_t, dsbt, npad, uw_t, usbt
 
 
@@ -878,9 +1090,11 @@ def hc_m5(h: mx.array, m5_packed: tuple[mx.array, mx.array, int, mx.array, mx.ar
     dims = wide // streams
     dw_t, dsbt, npad, uw_t, usbt = m5_packed
     nt = 32
-    mode = os.environ.get("R07_HC_M5", "1")
+    nt_up = _UP_NT_BY_ID.get(id(uw_t), nt)
+    q2_opt = _Q2_HC_OPT
+    mode = _R07_HC_M5
     use_sram = sram or (mode == "hybrid" and write_back == "grouped")
-    ks = wide // 1024 if use_sram else int(os.environ.get("R07_HC_KS", str(wide // 1024)))
+    ks = wide // 1024 if use_sram else (int(_R07_HC_KS) if _R07_HC_KS else wide // 1024)
     sk_in = 4
     tiles = -(-rows // 8)
     md = count(rows)
@@ -899,36 +1113,74 @@ def hc_m5(h: mx.array, m5_packed: tuple[mx.array, mx.array, int, mx.array, mx.ar
                       ["HN", "SSP", "NW", "PART", "Wq", "SBt", "eps", "mdims"], ["MIXED", "INJOUT"],
                       header=_MPP_HEADER + QDOT_HEADER + RINV)
         mixed, gates = up_k(inputs=[hn, ssp, norm_scale, part, uw_t, usbt, eps, md],
-                            template=[("S", streams), ("D", dims), ("LOW", low), ("ND", nd), ("KS", ks), ("NT", nt)],
-                            grid=((dims // nt) * 32 * streams, tiles, 1), threadgroup=(32 * streams, 1, 1),
+                            template=[("S", streams), ("D", dims), ("LOW", low), ("ND", nd), ("KS", ks), ("NT", nt_up)],
+                            grid=((dims // nt_up) * 32 * streams, tiles, 1), threadgroup=(32 * streams, 1, 1),
                             output_shapes=[(rows, dims), (max(rows, 2), streams)],
                             output_dtypes=[mx.bfloat16, mx.bfloat16])
         return hn, mixed, gates
 
     if write_back == "none":
-        nk = kernel("r07_hc_norm_xs_none", _HC_NORM_XSUM_NONE, ["H", "NW", "eps", "mdims"], ["HN", "NORMED", "XS"])
-        hn, normed, xs = nk(inputs=[h, norm_scale, eps, md],
-                            template=[("S", streams), ("D", dims), ("TG_THREADS", 1024)],
-                            grid=(streams * 1024, rows, 1), threadgroup=(1024, 1, 1),
+        if q2_opt:
+            nk = kernel("q2_hc_norm_xs_none_256", _HC_NORM_XSUM_NONE_256,
+                        ["H", "NW", "eps", "mdims"], ["HN", "NORMED", "XS"])
+            hn, normed, xs = nk(inputs=[h, norm_scale, eps, md],
+                                template=[("S", streams), ("D", dims)],
+                                grid=(streams * 256, rows, 1), threadgroup=(256, 1, 1),
+                                output_shapes=[(rows, wide), (rows, wide), (wide // 32, rows)],
+                                output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
+        else:
+            nk = kernel("r07_hc_norm_xs_none", _HC_NORM_XSUM_NONE, ["H", "NW", "eps", "mdims"], ["HN", "NORMED", "XS"])
+            hn, normed, xs = nk(inputs=[h, norm_scale, eps, md],
+                                template=[("S", streams), ("D", dims), ("TG_THREADS", 1024)],
+                                grid=(streams * 1024, rows, 1), threadgroup=(1024, 1, 1),
+                                output_shapes=[(rows, wide), (rows, wide), (wide // 32, rows)],
+                                output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
+    elif write_back == "add_broadcast":
+        nk = kernel("q2_hc_norm_xs_add_256", _HC_NORM_XSUM_ADD_256,
+                    ["H", "BR", "NW", "eps", "mdims"], ["HN", "NORMED", "XS"])
+        hn, normed, xs = nk(inputs=[h, branch[0], norm_scale, eps, md],
+                            template=[("S", streams), ("D", dims)],
+                            grid=(streams * 256, rows, 1), threadgroup=(256, 1, 1),
                             output_shapes=[(rows, wide), (rows, wide), (wide // 32, rows)],
                             output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
     elif write_back == "plain":
-        nk = kernel("r07_hc_norm_xs_plain", _HC_NORM_XSUM_PLAIN,
-                    ["H", "INJ", "BR", "NW", "eps", "mdims"], ["HN", "NORMED", "XS"])
-        hn, normed, xs = nk(inputs=[h, inject, branch[0], norm_scale, eps, md],
-                            template=[("S", streams), ("D", dims), ("TG_THREADS", 1024)],
-                            grid=(streams * 1024, rows, 1), threadgroup=(1024, 1, 1),
-                            output_shapes=[(rows, wide), (rows, wide), (wide // 32, rows)],
-                            output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
+        if q2_opt:
+            nk = kernel("q2_hc_norm_xs_plain_256", _HC_NORM_XSUM_PLAIN_256,
+                        ["H", "INJ", "BR", "NW", "eps", "mdims"], ["HN", "NORMED", "XS"])
+            hn, normed, xs = nk(inputs=[h, inject, branch[0], norm_scale, eps, md],
+                                template=[("S", streams), ("D", dims)],
+                                grid=(streams * 256, rows, 1), threadgroup=(256, 1, 1),
+                                output_shapes=[(rows, wide), (rows, wide), (wide // 32, rows)],
+                                output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
+        else:
+            nk = kernel("r07_hc_norm_xs_plain", _HC_NORM_XSUM_PLAIN,
+                        ["H", "INJ", "BR", "NW", "eps", "mdims"], ["HN", "NORMED", "XS"])
+            hn, normed, xs = nk(inputs=[h, inject, branch[0], norm_scale, eps, md],
+                                template=[("S", streams), ("D", dims), ("TG_THREADS", 1024)],
+                                grid=(streams * 1024, rows, 1), threadgroup=(1024, 1, 1),
+                                output_shapes=[(rows, wide), (rows, wide), (wide // 32, rows)],
+                                output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
     else:
-        # grouped (MoE): compute MoE branch ONCE across all streams via hc_norm, then fast zero-barrier normed+xsum!
-        hn, ssp = hc_norm(h, streams=streams, write_back=write_back, branch=branch, inject=inject)
-        nxk = kernel("r07_hc_normed_xs_only", _HC_NORMED_XSUM_ONLY,
-                     ["HN", "SSP", "NW", "eps", "mdims"], ["NORMED", "XS"], header=QDOT_HEADER + RINV)
-        normed, xs = nxk(inputs=[hn, ssp, norm_scale, eps, md], template=[("S", streams), ("D", dims)],
-                         grid=((wide // 32 // 8) * 256, rows, 1), threadgroup=(256, 1, 1),
-                         output_shapes=[(rows, wide), (wide // 32, rows)],
-                         output_dtypes=[mx.bfloat16, mx.float32])
+        if q2_opt:
+            y, weights, logits = branch
+            nk = kernel("q2_hc_norm_xs_grouped", _HC_NORM_XSUM_GROUPED,
+                        ["H", "INJ", "Y", "WTS", "LG", "NW", "eps", "mdims"], ["HN", "NORMED", "XS"],
+                        header=QDOT_HEADER)
+            hn, normed, xs = nk(
+                inputs=[h, inject, y, weights, logits, norm_scale, eps, md],
+                template=[("S", streams), ("D", dims), ("TOPK", int(weights.shape[-1])), ("NL", int(logits.shape[-1]))],
+                grid=(streams * 256, rows, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(rows, wide), (rows, wide), (wide // 32, rows)],
+                output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32])
+        else:
+            # grouped (MoE): compute MoE branch ONCE across all streams via hc_norm, then fast zero-barrier normed+xsum!
+            hn, ssp = hc_norm(h, streams=streams, write_back=write_back, branch=branch, inject=inject)
+            nxk = kernel("r07_hc_normed_xs_only", _HC_NORMED_XSUM_ONLY,
+                         ["HN", "SSP", "NW", "eps", "mdims"], ["NORMED", "XS"], header=QDOT_HEADER + RINV)
+            normed, xs = nxk(inputs=[hn, ssp, norm_scale, eps, md], template=[("S", streams), ("D", dims)],
+                             grid=((wide // 32 // 8) * 256, rows, 1), threadgroup=(256, 1, 1),
+                             output_shapes=[(rows, wide), (wide // 32, rows)],
+                             output_dtypes=[mx.bfloat16, mx.float32])
 
     down_k = kernel("r07_hc_down_m5", _HC_DOWN_M5, ["NORMED", "XS", "Wq", "SBt", "mdims"], ["PART"],
                     header=_MPP_HEADER)
@@ -940,8 +1192,8 @@ def hc_m5(h: mx.array, m5_packed: tuple[mx.array, mx.array, int, mx.array, mx.ar
     up_k = kernel("r07_hc_up_m5", _HC_UP_M5, ["NORMED", "PART", "Wq", "SBt", "mdims"], ["MIXED", "INJOUT"],
                   header=_MPP_HEADER + QDOT_HEADER)
     mixed, gates = up_k(inputs=[normed, part, uw_t, usbt, md],
-                        template=[("S", streams), ("D", dims), ("LOW", low), ("ND", nd), ("KS", ks), ("NT", nt)],
-                        grid=((dims // nt) * 32 * streams, tiles, 1), threadgroup=(32 * streams, 1, 1),
+                        template=[("S", streams), ("D", dims), ("LOW", low), ("ND", nd), ("KS", ks), ("NT", nt_up)],
+                        grid=((dims // nt_up) * 32 * streams, tiles, 1), threadgroup=(32 * streams, 1, 1),
                         output_shapes=[(rows, dims), (max(rows, 2), streams)],
                         output_dtypes=[mx.bfloat16, mx.bfloat16])
     return hn, mixed, gates

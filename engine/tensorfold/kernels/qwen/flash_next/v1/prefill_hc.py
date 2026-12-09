@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import mlx.core as mx
@@ -69,6 +70,80 @@ _HC_MIX = r"""
 
 _HEADER = base.QDOT_HEADER + RINV
 
+_Q2_HC_OPT = os.environ.get("Q2_HC_OPT", "1") != "0"
+
+_HC_NORM_NORMED_NONE_256 = r"""
+  const uint t = thread_position_in_threadgroup.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int s = int(threadgroup_position_in_grid.x);
+  const int r = int(threadgroup_position_in_grid.y);
+  constexpr int W = S * D;
+  constexpr int NT = D / 256;
+  threadgroup float part[NT][8];
+
+  float hv_reg[NT];
+  for (int j = 0; j < NT; j++) {
+    const int d = j * 256 + int(t);
+    const int e = s * D + d;
+    const float hv = float(H[size_t(r) * W + e]);
+    HN[size_t(r) * W + e] = bfloat(hv);
+    hv_reg[j] = hv;
+    const float ss = simd_sum(hv * hv);
+    if (lane == 0) part[j][sg] = ss;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (int j = 0; j < NT; j++) {
+    float bj = 0.0f;
+    for (int k = 0; k < 8; k++) bj += part[j][k];
+    total += bj;
+  }
+  const float rinv = metal::rsqrt(total / float(D) + eps[0]);
+  for (int j = 0; j < NT; j++) {
+    const int d = j * 256 + int(t);
+    const int e = s * D + d;
+    NORMED[size_t(r) * W + e] = bfloat((hv_reg[j] * rinv) * NW[e]);
+  }
+"""
+
+_HC_NORM_NORMED_PLAIN_256 = r"""
+  const uint t = thread_position_in_threadgroup.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int s = int(threadgroup_position_in_grid.x);
+  const int r = int(threadgroup_position_in_grid.y);
+  constexpr int W = S * D;
+  constexpr int NT = D / 256;
+  threadgroup float part[NT][8];
+
+  const float inj = float(INJ[r * S + s]);
+  float hv_reg[NT];
+  for (int j = 0; j < NT; j++) {
+    const int d = j * 256 + int(t);
+    const int e = s * D + d;
+    const float branch = float(BR[size_t(r) * D + d]);
+    const float hv = float(bfloat(float(H[size_t(r) * W + e]) + float(bfloat(branch * inj))));
+    HN[size_t(r) * W + e] = bfloat(hv);
+    hv_reg[j] = hv;
+    const float ss = simd_sum(hv * hv);
+    if (lane == 0) part[j][sg] = ss;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (int j = 0; j < NT; j++) {
+    float bj = 0.0f;
+    for (int k = 0; k < 8; k++) bj += part[j][k];
+    total += bj;
+  }
+  const float rinv = metal::rsqrt(total / float(D) + eps[0]);
+  for (int j = 0; j < NT; j++) {
+    const int d = j * 256 + int(t);
+    const int e = s * D + d;
+    NORMED[size_t(r) * W + e] = bfloat((hv_reg[j] * rinv) * NW[e]);
+  }
+"""
+
 
 def _qmm(x: mx.array, w: Any) -> mx.array:
     from tensorfold.kernels.qwen.flash_next.v1 import prefill_mm
@@ -82,14 +157,30 @@ def hyper_connection(hc: Any, h: mx.array, pending: tuple[mx.array, mx.array] | 
 
     rows, wide = h.shape
     dims = wide // streams
-    if pending is None:
-        h_new, ssp = hc_norm(h, streams=streams)
+    if _Q2_HC_OPT and dims % 256 == 0:
+        if pending is None:
+            fnk = base.kernel("q2_pf_hc_norm_normed_none", _HC_NORM_NORMED_NONE_256,
+                              ["H", "NW", "eps"], ["HN", "NORMED"])
+            h_new, normed = fnk(inputs=[h, hc.scale, eps], template=[("S", streams), ("D", dims)],
+                                grid=(streams * 256, rows, 1), threadgroup=(256, 1, 1),
+                                output_shapes=[(rows, wide), (rows, wide)],
+                                output_dtypes=[mx.bfloat16, mx.bfloat16])
+        else:
+            fnk = base.kernel("q2_pf_hc_norm_normed_plain", _HC_NORM_NORMED_PLAIN_256,
+                              ["H", "INJ", "BR", "NW", "eps"], ["HN", "NORMED"])
+            h_new, normed = fnk(inputs=[h, pending[1], pending[0], hc.scale, eps], template=[("S", streams), ("D", dims)],
+                                grid=(streams * 256, rows, 1), threadgroup=(256, 1, 1),
+                                output_shapes=[(rows, wide), (rows, wide)],
+                                output_dtypes=[mx.bfloat16, mx.bfloat16])
     else:
-        h_new, ssp = hc_norm(h, streams=streams, write_back="plain", branch=(pending[0],), inject=pending[1])
-    normed_k = base.kernel("tf_hc_normed_vec", _HC_NORMED, ["HN", "SSP", "NW", "eps"], ["NORMED"], header=_HEADER)
-    normed = normed_k(inputs=[h_new, ssp, hc.scale, eps], template=[("S", streams), ("D", dims)],
-                      grid=(wide // 8, rows, 1), threadgroup=(min(wide // 8, 256), 1, 1), output_shapes=[(rows, wide)],
-                      output_dtypes=[mx.bfloat16])[0]
+        if pending is None:
+            h_new, ssp = hc_norm(h, streams=streams)
+        else:
+            h_new, ssp = hc_norm(h, streams=streams, write_back="plain", branch=(pending[0],), inject=pending[1])
+        normed_k = base.kernel("tf_hc_normed_vec", _HC_NORMED, ["HN", "SSP", "NW", "eps"], ["NORMED"], header=_HEADER)
+        normed = normed_k(inputs=[h_new, ssp, hc.scale, eps], template=[("S", streams), ("D", dims)],
+                          grid=(wide // 8, rows, 1), threadgroup=(min(wide // 8, 256), 1, 1), output_shapes=[(rows, wide)],
+                          output_dtypes=[mx.bfloat16])[0]
     dn = _qmm(normed, hc.down)                                          # [R, LOW (+ S inject rows)]
     nd = int(dn.shape[1])
     low = hc.low
@@ -136,10 +227,14 @@ def hidden(model: Any, tokens: np.ndarray, cache: list[Any]) -> mx.array:
         if depth and (i + 1) % depth == 0:
             step = (h, *pending, *states)
             states = []
+            if _Q2_HC_OPT and queued is not None:
+                mx.eval(*queued)
             mx.async_eval(*step)
-            if queued is not None:
+            if not _Q2_HC_OPT and queued is not None:
                 mx.eval(*queued)
             queued = step
+    if _Q2_HC_OPT and queued is not None:
+        mx.eval(*queued)
     h, mixed, _ = hyper_connection(fused.mixer, h, pending, streams=streams, eps=eps)
     model.__dict__["last_streams"] = h                                  # [L, S*D]: the streams before the mixer
     return mixed[None]
@@ -189,10 +284,14 @@ def hidden_pass(model: Any, tokens: np.ndarray, cache: list[Any], sizes: Any) ->
             if depth and (i + 1) % depth == 0:
                 step = (h, *pending, *states)
                 states = []
+                if _Q2_HC_OPT and queued is not None:
+                    mx.eval(*queued)
                 mx.async_eval(*step)
-                if queued is not None:
+                if not _Q2_HC_OPT and queued is not None:
                     mx.eval(*queued)
                 queued = step
+        if _Q2_HC_OPT and queued is not None:
+            mx.eval(*queued)
         h, mixed, _ = hyper_connection(fused.mixer, h, pending, streams=streams, eps=eps)
     model.__dict__["last_streams"] = h                                  # [L, S*D]: the streams before the mixer
     return mixed[None]

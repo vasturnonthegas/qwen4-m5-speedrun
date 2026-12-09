@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import mlx.core as mx
@@ -78,6 +79,72 @@ _RMS_ROWS = r"""
   const float rinv = metal::rsqrt(total / float(G) + eps[0]);
   for (int i = int(t); i < G; i += 1024)
     OUT[base + i] = bfloat((float(X[base + i]) * rinv) * SCALE[(grp * G + i) % SW]);
+"""
+
+_Q2_EMBED_OPT = os.environ.get("Q2_EMBED_OPT", "1") != "0"
+
+_RMS_ROWS_256 = r"""
+  // 256-thread version for G % 1024 == 0: 0-ULP bit-exact to 1024-thread _RMS_ROWS with 4x smaller TG.
+  const uint t = thread_position_in_threadgroup.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int r = int(threadgroup_position_in_grid.y);
+  const int grp = int(threadgroup_position_in_grid.x);
+  const size_t base = size_t(r) * W + size_t(grp) * G;
+  threadgroup float part[32];
+  for (int p = 0; p < 4; p++) {
+    const int t1024 = p * 256 + int(t);
+    float ss = 0.0f;
+    for (int i = t1024; i < G; i += 1024) { const float v = float(X[base + i]); ss = fma(v, v, ss); }
+    ss = simd_sum(ss);
+    if (lane == 0) part[p * 8 + int(sg)] = ss;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (int k = 0; k < 32; k++) total += part[k];
+  const float rinv = metal::rsqrt(total / float(G) + eps[0]);
+  for (int p = 0; p < 4; p++) {
+    const int t1024 = p * 256 + int(t);
+    for (int i = t1024; i < G; i += 1024)
+      OUT[base + i] = bfloat((float(X[base + i]) * rinv) * SCALE[(grp * G + i) % SW]);
+  }
+"""
+
+_EMBED_RMS_ROWS_256 = r"""
+  // Fused embed_rows + rms_norm_rows (1 TG of 256 threads per token row, DIMS % 1024 == 0), 0-ULP bit-exact.
+  const uint t = thread_position_in_threadgroup.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int r = int(threadgroup_position_in_grid.y);
+  const size_t row = size_t(IDS[r]);
+  constexpr int NP = DIMS / 1024;
+  threadgroup float part[32];
+  float xv[4 * NP];
+  for (int p = 0; p < 4; p++) {
+    const int t1024 = p * 256 + int(t);
+    float ss = 0.0f;
+    for (int j = 0; j < NP; j++) {
+      const int d = t1024 + j * 1024;
+      const uint word = W[row * (DIMS / 8) + d / 8];
+      const bfloat q = bfloat(float((word >> (4 * (d % 8))) & 0xFu));
+      const float v = float(SC[row * (DIMS / 32) + d / 32] * q + BI[row * (DIMS / 32) + d / 32]);
+      xv[p * NP + j] = v;
+      ss = fma(v, v, ss);
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) part[p * 8 + int(sg)] = ss;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (int k = 0; k < 32; k++) total += part[k];
+  const float rinv = metal::rsqrt(total / float(DIMS) + eps[0]);
+  for (int p = 0; p < 4; p++) {
+    const int t1024 = p * 256 + int(t);
+    for (int j = 0; j < NP; j++) {
+      const int d = t1024 + j * 1024;
+      OUT[size_t(r) * DIMS + d] = bfloat((xv[p * NP + j] * rinv) * SCALE[d]);
+    }
+  }
 """
 
 
@@ -170,6 +237,12 @@ _EMBED_ROWS_Q = edited(_EMBED_ROWS, [("  const uint word = W[row * (DIMS / 8) + 
                                      (_CODE[0], _CODE[1].replace("ROW", "row")), (
     "const bfloat v = SC[row * (DIMS / 32) + d / 32] * q + BI[row * (DIMS / 32) + d / 32];",
     "const bfloat v = SC[row * (DIMS / GS) + d / GS] * q + BI[row * (DIMS / GS) + d / GS];")])
+_EMBED_RMS_ROWS_256_Q = edited(_EMBED_RMS_ROWS_256, [
+    ("      const uint word = W[row * (DIMS / 8) + d / 8];\n", ""),
+    (_CODE[0], _CODE[1].replace("ROW", "row")),
+    ("const float v = float(SC[row * (DIMS / 32) + d / 32] * q + BI[row * (DIMS / 32) + d / 32]);",
+     "const float v = float(SC[row * (DIMS / GS) + d / GS] * q + BI[row * (DIMS / GS) + d / GS]);"),
+])
 
 
 def _lookup(name: str, q4: Any, generic: Any, inputs: list[str], bits: int, group: int) -> tuple[Any, list]:
@@ -258,27 +331,59 @@ def _ple_lookup(ids: Any, tables: PleTables) -> mx.array:
                   grid=(tables.dims, heads, rows), threadgroup=(tables.dims, 1, 1),
                   output_shapes=[(rows, heads * tables.dims)], output_dtypes=[mx.bfloat16])[0]
 
+def _pad_host_ids(ids: Any) -> tuple[mx.array, int]:
+    import numpy as np
+
+    if isinstance(ids, mx.array):
+        rows = int(ids.size)
+        return padded(ids.reshape(-1).astype(mx.uint32)), rows
+    arr = np.asarray(ids, dtype=np.uint32).reshape(-1)
+    rows = int(arr.size)
+    if _Q2_EMBED_OPT and rows < 8:
+        arr = np.pad(arr, (0, 8 - rows))
+        return mx.array(arr), rows
+    return padded(mx.array(arr)), rows
+
+
 def embed_rows(ids: Any, embedding: Any, *, tile: int = 1) -> mx.array:
     """Repeat each dequantized token row tile times into bf16 [R, tile * DIMS], matching mx.dequantize bit for bit."""
 
-    import numpy as np
-
-    if not isinstance(ids, mx.array):
-        ids = mx.array(np.asarray(ids, dtype=np.uint32).reshape(-1))
-    rows = int(ids.size)
+    ids_arr, rows = _pad_host_ids(ids)
     bits, group = int(getattr(embedding, "bits", 4)), int(getattr(embedding, "group_size", 32))
     dims = int(embedding.weight.shape[1]) * 32 // bits
     run, fmt = _lookup("embed_rows", _EMBED_ROWS, _EMBED_ROWS_Q, ["IDS", "W", "SC", "BI"], bits, group)
-    return run(inputs=[padded(ids.reshape(-1).astype(mx.uint32)), embedding.weight, embedding.scales, embedding.biases],
+    return run(inputs=[ids_arr, embedding.weight, embedding.scales, embedding.biases],
                   template=[("DIMS", dims), ("TILE", tile), *fmt], grid=(dims, rows, 1),
                   threadgroup=(min(dims, 256), 1, 1),
                   output_shapes=[(rows, tile * dims)], output_dtypes=[mx.bfloat16])[0]
+
+
+def embed_rms_norm_rows(ids: Any, embedding: Any, scale: mx.array, eps: mx.array) -> mx.array:
+    """Fused embed_rows(tile=1) + rms_norm_rows in 1 dispatch (DIMS % 1024 == 0, 0-ULP bit-exact)."""
+
+    ids_arr, rows = _pad_host_ids(ids)
+    bits, group = int(getattr(embedding, "bits", 4)), int(getattr(embedding, "group_size", 32))
+    dims = int(embedding.weight.shape[1]) * 32 // bits
+    if dims % 1024:
+        return rms_norm_rows(embed_rows(ids_arr[:rows], embedding), scale, eps)
+    run, fmt = _lookup("embed_rms_256", _EMBED_RMS_ROWS_256, _EMBED_RMS_ROWS_256_Q,
+                       ["IDS", "W", "SC", "BI", "SCALE", "eps"], bits, group)
+    return run(inputs=[ids_arr, embedding.weight, embedding.scales, embedding.biases, scale, eps],
+               template=[("DIMS", dims), *fmt], grid=(256, rows, 1),
+               threadgroup=(256, 1, 1),
+               output_shapes=[(rows, dims)], output_dtypes=[mx.bfloat16])[0]
+
 
 def rms_norm_rows(x: mx.array, scale: mx.array, eps: mx.array, *, group: int | None = None) -> mx.array:
     """CenteredRMSNorm's (1 + w) RMSNorm over each row (or each run of ``group`` features) of x [R, W] -> bf16."""
 
     rows, width = x.shape
     g = int(group or width)
+    if _Q2_EMBED_OPT and g % 1024 == 0:
+        run = kernel("q2_rms_rows_256", _RMS_ROWS_256, ["X", "SCALE", "eps"], ["OUT"])
+        return run(inputs=[x, scale, eps], template=[("W", width), ("G", g), ("SW", int(scale.shape[-1]))],
+                   grid=(256 * (width // g), rows, 1), threadgroup=(256, 1, 1),
+                   output_shapes=[(rows, width)], output_dtypes=[mx.bfloat16])[0]
     run = kernel("q4_rms_rows", _RMS_ROWS, ["X", "SCALE", "eps"], ["OUT"])
     return run(inputs=[x, scale, eps], template=[("W", width), ("G", g), ("SW", int(scale.shape[-1]))],
                   grid=(1024 * (width // g), rows, 1), threadgroup=(1024, 1, 1),

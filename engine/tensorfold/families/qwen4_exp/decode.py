@@ -272,6 +272,8 @@ class FusedDecode:
         self.fast_mtp = False
         self.mtp_attn_parts = int(os.environ.get("TF_MTP_ATTN_PARTS", "16"))
         self.r14_topk_a0 = int(os.environ.get("TF_R14_TOPK_A0", "0") or 0)
+        self._router_split_env = os.environ.get("R07_ROUTER_SPLIT", "1") != "0"
+        self._hc_sram = os.environ.get("R07_HC_M5", "1") == "sram"
 
     def _get_gdn_mat(self, index: int) -> Any:
         mat = self._gdn_mats.get(index)
@@ -518,7 +520,8 @@ class FusedDecode:
 
         key = (past, rows)
         if self._pos[0] != key:
-            self._pos = (key, mx.arange(past, past + rows, dtype=mx.int32))
+            n = max(rows, 8) if attention._Q2_ATTN_OPT else rows
+            self._pos = (key, mx.arange(past, past + n, dtype=mx.int32))
         return self._pos[1]
 
     def _attention(self, index: int, x: mx.array, cache: Any) -> mx.array:
@@ -534,13 +537,19 @@ class FusedDecode:
         else:
             p = project(x, proj)
         positions = self._positions(past, rows)
-        q, k, iq = attention.attn_prep(p, positions, q_scale, k_scale, iq_scale, self.eps, q_heads=heads,
-                               kv_heads=kv_heads, head_dim=dims, index_heads=index_heads, index_dim=index_dims,
-                               rotary_dim=cfg.rotary_dim, base=cfg.rope_theta)
         at = heads * 2 * dims
-        v = p[:, at + kv_heads * dims: at + 2 * kv_heads * dims].reshape(rows, kv_heads, dims)
         raw_key = p[:, at + 2 * kv_heads * dims + index_heads * index_dims:]
-        _, _, raw = cache.update(k.transpose(1, 0, 2)[None], v.transpose(1, 0, 2)[None], raw_key[None])
+        if attention._Q2_ATTN_OPT:
+            q, k, v, iq = attention.attn_prep_kv(p, positions, q_scale, k_scale, iq_scale, self.eps, q_heads=heads,
+                                                 kv_heads=kv_heads, head_dim=dims, index_heads=index_heads,
+                                                 index_dim=index_dims, rotary_dim=cfg.rotary_dim, base=cfg.rope_theta)
+            _, _, raw = cache.update(k, v, raw_key[None])
+        else:
+            q, k, iq = attention.attn_prep(p, positions, q_scale, k_scale, iq_scale, self.eps, q_heads=heads,
+                                           kv_heads=kv_heads, head_dim=dims, index_heads=index_heads,
+                                           index_dim=index_dims, rotary_dim=cfg.rotary_dim, base=cfg.rope_theta)
+            v = p[:, at + kv_heads * dims: at + 2 * kv_heads * dims].reshape(rows, kv_heads, dims)
+            _, _, raw = cache.update(k.transpose(1, 0, 2)[None], v.transpose(1, 0, 2)[None], raw_key[None])
         ratio, top = cfg.indexer_compress_ratio, a.indexer.top_blocks
         ends = [past + r + 1 for r in range(rows)]
         complete = [e // ratio for e in ends]
@@ -584,7 +593,7 @@ class FusedDecode:
         cfg = self.cfg
         rows = int(x.shape[0])
         step = base.MAX_ROWS
-        split = (DENSE == "rows") or self.fast_mtp or (os.environ.get("R07_ROUTER_SPLIT", "1") != "0")
+        split = (DENSE == "rows") or self.fast_mtp or self._router_split_env
         logits = (experts.router(x, router_rows, split=split) if rows <= step else
                   mx.concatenate([experts.router(x[i:i + step], router_rows, split=split)
                                   for i in range(0, rows, step)]))
@@ -607,9 +616,8 @@ class FusedDecode:
 
         kind, branch, inject = pending
         if conn.m5 is not None:
-            sram = os.environ.get("R07_HC_M5", "1") == "sram"
             return hc.hc_m5(h, conn.m5, conn.scale, eps=self.eps, streams=self.streams, low=conn.low,
-                            nd=conn.down.rows, write_back=kind, branch=branch, inject=inject, sram=sram)
+                            nd=conn.down.rows, write_back=kind, branch=branch, inject=inject, sram=self._hc_sram)
         hn, ssp = hc.hc_norm(h, streams=self.streams, write_back=kind, branch=branch, inject=inject)
         project_hc = rows.hc_project if DENSE == "rows" else hc.hc_project     # before M5: each row its own threadgroups
         mixed, gates = project_hc(hn, ssp, conn.down, conn.up, conn.scale, eps=self.eps, streams=self.streams,
@@ -625,13 +633,13 @@ class FusedDecode:
         return self.run(h, tokens, cache, parents=parents)
 
     def run(self, h: mx.array, tokens: np.ndarray | mx.array | None, cache: list[Any],
-            parents: Sequence[int] | None = None) -> mx.array:
+            parents: Sequence[int] | None = None, *, initial_pending: Any = _NONE) -> mx.array:
         """The layers and the final mixer from residual streams h [R, S*D]: mixed hidden states [1, R, D]."""
 
         model = self.model
         tree = self.parse_two_branch(parents)
         self._last_heads = [cache[0]] if cache else []
-        pending = _NONE
+        pending = initial_pending
         if tree is None:
             for i, layer in enumerate(model.layers):
                 c = cache[i]
